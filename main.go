@@ -149,6 +149,7 @@ type Query struct {
 	Distinct     string          `bson:"distinct,omitempty"`
 	Projection   []string        `bson:"projection,omitempty"`
 	Lookups      []LookupClause  `bson:"lookups,omitempty"` // <-- Tipado fuerte
+	Explain      bool            `bson:"explain,omitempty"`
 }
 
 // --- Infraestructura del Connection Pool ---
