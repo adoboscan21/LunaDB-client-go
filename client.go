@@ -474,12 +474,12 @@ func (c *Client) UserDeleteContext(ctx context.Context, username string) (*Comma
 	return c.executeFrame(ctx, frame)
 }
 
-// Backup triggers an atomic cross-shard hot backup on the server (root only).
+// Backup triggers an online non-blocking .tar.zst hot backup on the server (root only).
 func (c *Client) Backup() (*CommandResponse, error) {
 	return c.BackupContext(context.Background())
 }
 
-// BackupContext triggers an atomic cross-shard hot backup (root only) respecting ctx.
+// BackupContext triggers an online non-blocking .tar.zst hot backup (root only) respecting ctx.
 func (c *Client) BackupContext(ctx context.Context) (*CommandResponse, error) {
 	frame, err := buildFrame(cmdBackup, nil)
 	if err != nil {

@@ -50,6 +50,17 @@ const (
 	cmdBegin    byte = 25
 	cmdCommit   byte = 26
 	cmdRollback byte = 27
+
+	// Protocol v2 Additive Commands (28..36)
+	cmdHello               byte = 28
+	cmdIndexCreateEx       byte = 29
+	cmdCollectionSchemaSet byte = 30
+	cmdCollectionSchemaGet byte = 31
+	cmdBeginEx             byte = 32
+	cmdAuthToken           byte = 33
+	cmdTokenIssue          byte = 34
+	cmdAnalyze             byte = 35
+	cmdCompact             byte = 36
 )
 
 // Server ResponseStatus codes (1..6) matching LunaDB internal/protocol/protocol.go.
@@ -65,6 +76,8 @@ const (
 // Protocol safety bounds mirroring LunaDB internal/protocol/protocol.go and internal/handler/auth.go.
 const (
 	MaxAuthFieldLen        uint32 = 1024
+	MaxTokenFieldLen       uint32 = 4096
+	MaxHelloPayloadLen     uint32 = 64 * 1024
 	MaxBcryptPasswordBytes int    = 72
 	MaxStringLen           uint32 = 32 * 1024 * 1024  // 32 MB
 	MaxBytesLen            uint32 = 64 * 1024 * 1024  // 64 MB
@@ -223,6 +236,16 @@ func (fb *frameBuilder) writeBytes(b []byte) error {
 	byteOrder.PutUint32(lenBytes[:], uLen)
 	_, _ = fb.buf.Write(lenBytes[:])
 	_, _ = fb.buf.Write(b)
+	return nil
+}
+
+func (fb *frameBuilder) writeUint32(v uint32) error {
+	if err := fb.checkTotalBudget(4); err != nil {
+		return err
+	}
+	var b [4]byte
+	byteOrder.PutUint32(b[:], v)
+	_, _ = fb.buf.Write(b[:])
 	return nil
 }
 

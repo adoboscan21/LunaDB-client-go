@@ -1,20 +1,20 @@
-# LunaDB Go Client SDK
+# LunaDB Official Go Client (`LunaDB-client-go`)
 
-The official Go client library for **LunaDB** (`package client`, module `github.com/adoboscan21/lunadb-client-go`). It provides a thread-safe, context-aware, connection-pooled, TLS 1.2+-hardened SDK implementing **100% parity with all 27 LunaDB binary protocol commands**, single-shard 1PC / multi-shard 2PC ACID transactions with Read-Your-Own-Writes, 1-to-N `lookups`, `EXPLAIN`, and native BSON fidelity (`int64 > 2^53`, `primitive.DateTime`, `bson.M`, and typed Go structs).
+The official Go connector for **LunaDB v2.0** (`package client`). Provides a thread-safe TLS 1.2+ connection pool, automatic **Protocol v2** capability negotiation (`CmdHello`), typed structured error sentinels (`errors.Is` / `errors.As`), **MVCC Snapshot Isolation** transactions with automatic conflict retry (`RunInTx`), industrial v2 indexes, BSON schema validation, keyset cursor pagination, Fast-Auth HMAC-SHA256 session tokens, full `context.Context` cancellation, and zero-CGO portability across Linux and Windows.
 
 ---
 
 ## Table of Contents
 
 1. [Installation & Requirements](#1-installation--requirements)
-2. [Connection, TLS, Login & Connection Pool](#2-connection-tls-login--connection-pool)
-3. [Complete Reference (All 27 Commands)](#3-complete-reference-all-27-commands)
-   - [Collections & Secondary Indexes](#collections--secondary-indexes)
+2. [Connection, TLS, Fast-Auth & Connection Pool](#2-connection-tls-fast-auth--connection-pool)
+3. [Complete API Reference with Runnable Examples](#3-complete-api-reference-with-runnable-examples)
+   - [Collections, Industrial Indexes v2, Schemas & Maintenance](#collections-industrial-indexes-v2-schemas--maintenance)
    - [Single & Bulk CRUD](#single--bulk-crud)
-   - [Query Engine (Filters, Sorting, Aggregations, Lookups & `EXPLAIN`)](#query-engine-filters-sorting-aggregations-lookups--explain)
-   - [BSON Types in Go](#bson-types-in-go)
-   - [ACID Transactions (`Tx`)](#acid-transactions-tx)
-   - [User Administration, Backup & Restore](#user-administration-backup--restore)
+   - [Query Engine, Keyset Cursors, External Sort & EXPLAIN](#query-engine-keyset-cursors-external-sort--explain)
+   - [BSON Type Fidelity (`int64 > 2^53`)](#bson-type-fidelity-int64--253)
+   - [MVCC Snapshot Isolation Transactions & `RunInTx`](#mvcc-snapshot-isolation-transactions--runintx)
+   - [Administration, RBAC, Fast-Auth Tokens & Backups](#administration-rbac-fast-auth-tokens--backups)
 4. [`*Context` Variants, Cancellation & Error Handling](#4-context-variants-cancellation--error-handling)
 5. [Testing](#5-testing)
 
@@ -22,134 +22,158 @@ The official Go client library for **LunaDB** (`package client`, module `github.
 
 ## 1. Installation & Requirements
 
-- **Go `1.24.4` or higher**
-- **Dependency:** `go.mongodb.org/mongo-driver` (BSON serialization/deserialization)
+- **Go 1.24.4+** (`CGO_ENABLED=0` compatible on Linux, macOS, and Windows)
 
 ```bash
-go get github.com/adoboscan21/lunadb-client-go
+go get github.com/adoboscan21/lunadb-client-go@latest
 ```
 
-Import the package (commonly aliased as `lunadb` or used directly as `client`):
-
 ```go
-import lunadb "github.com/adoboscan21/lunadb-client-go"
+import (
+    lunadb "github.com/adoboscan21/lunadb-client-go"
+    "go.mongodb.org/mongo-driver/bson"
+    "go.mongodb.org/mongo-driver/bson/primitive"
+)
 ```
 
 ---
 
-## 2. Connection, TLS, Login & Connection Pool
+## 2. Connection, TLS, Fast-Auth & Connection Pool
 
 ### `ClientOptions` Reference
 
 | Field | Type | Default | Description |
 |---|---|---|---|
-| `Host` | `string` | `""` | Server hostname, IPv4 address (`"127.0.0.1"`), or IPv6 literal (`"::1"` — formatted safely via `net.JoinHostPort`). |
-| `Port` | `int` | `0` | Server TCP/TLS port (typically `5876`). |
-| `Username` | `string` | `""` | Account username (`<= 1024` bytes). |
-| `Password` | `string` | `""` | Account password (`<= 72` UTF-8 bytes, matching server `bcrypt` ceiling). Redacted automatically in `ClientOptions.String()` and `Client.String()`. |
-| `ServerCertPath` | `string` | `""` | Path to a PEM-encoded CA or server certificate file used to verify the server. |
-| `ServerCertPEM` | `[]byte` | `nil` | In-memory PEM-encoded CA/server certificate bytes (useful in containers or embedded configs). |
-| `ServerName` | `string` | `""` | Explicit TLS SNI / hostname override for certificate verification. |
-| `InsecureSkipVerify` | `bool` | `false` | Disables TLS certificate verification. **Keep `false` in production.** |
-| `TLSConfig` | `*tls.Config` | `nil` | Custom base `*tls.Config` (cloned internally; `MinVersion` is always hardened to at least TLS 1.2). |
-| `PoolSize` | `int` | `5` | Maximum number of pooled authenticated TLS connections. |
-| `DialTimeout` | `time.Duration` | `10s` | Timeout for TCP dial, TLS handshake, and initial `AUTH` handshake per connection. |
-| `ReadTimeout` | `time.Duration` | `30s` | Per-command socket read deadline (overridden when a `context.Context` has an earlier deadline). |
-| `WriteTimeout` | `time.Duration` | `30s` | Per-command socket write deadline. |
-| `AcquireTimeout` | `time.Duration` | `10s` | Maximum wait time to acquire a connection slot when all `PoolSize` slots are busy. |
+| `Host` | `string` | `""` | Server hostname, IPv4, or IPv6 address (formatted safely via `net.JoinHostPort`). |
+| `Port` | `int` | `0` | Server port (e.g., `5876`). |
+| `Username` | `string` | `""` | Username for `CmdAuthenticate` (max 1,024 B). |
+| `Password` | `string` | `""` | Password for `CmdAuthenticate` (max 72 UTF-8 B for `bcrypt`). |
+| `Token` | `string` | `""` | Optional Fast-Auth HMAC-SHA256 session token (uses `CmdAuthToken` instead of `Username`/`Password`). |
+| `DisableHello` | `bool` | `false` | Opt-out from automatic Protocol v2 `CmdHello` negotiation (enabled by default; automatically falls back to v1 on older servers). |
+| `ServerCertPath` | `string` | `""` | Path to a PEM server/CA certificate file loaded into a strict TLS 1.2+ `RootCAs` pool. |
+| `ServerCertPEM` | `[]byte` | `nil` | In-memory PEM certificate bytes (takes precedence over `ServerCertPath`). |
+| `ServerName` | `string` | `Host` | Explicit TLS SNI / hostname verification override. |
+| `InsecureSkipVerify` | `bool` | `false` | Skips TLS certificate verification (development/testing only). |
+| `TLSConfig` | `*tls.Config` | `nil` | Custom `*tls.Config` cloned with `MinVersion >= TLS 1.2`. |
+| `PoolSize` | `int` | `10` | Maximum pooled authenticated TLS connections (all sockets configure `TCP_NODELAY`). |
+| `DialTimeout` | `time.Duration` | `10s` | Timeout covering TCP dial, TLS handshake, `HELLO`, and `AUTH`. |
+| `ReadTimeout` | `time.Duration` | `30s` | Default per-command socket read timeout. |
+| `WriteTimeout` | `time.Duration` | `30s` | Default per-command socket write timeout. |
+| `AcquireTimeout` | `time.Duration` | `10s` | Maximum wait for an available pool slot when all connections are busy. |
 
-### End-to-End Quick Start
+### Connecting & Checking Server Capabilities
 
 ```go
 package main
 
 import (
-	"context"
-	"fmt"
-	"log"
-	"time"
+    "context"
+    "fmt"
+    "log"
+    "time"
 
-	lunadb "github.com/adoboscan21/lunadb-client-go"
+    lunadb "github.com/adoboscan21/lunadb-client-go"
 )
 
 func main() {
-	client := lunadb.NewClient(lunadb.ClientOptions{
-		Host:           "localhost", // Supports IPv4, DNS names, and IPv6 literals like "::1"
-		Port:           5876,
-		Username:       "admin",
-		Password:       "adminpass",
-		ServerCertPath: "certificates/server.crt",
-		PoolSize:       10,
-		DialTimeout:    10 * time.Second,
-		ReadTimeout:    30 * time.Second,
-		WriteTimeout:   30 * time.Second,
-		AcquireTimeout: 10 * time.Second,
-	})
+    client := lunadb.NewClient(lunadb.ClientOptions{
+        Host:           "localhost",
+        Port:           5876,
+        Username:       "admin",
+        Password:       "CHANGE_ME_STRONG_ADMIN_PASSWORD",
+        ServerCertPath: "certificates/server.crt",
+        PoolSize:       16,
+        DialTimeout:    5 * time.Second,
+        ReadTimeout:    30 * time.Second,
+    })
+    defer client.Close()
 
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
+    ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+    defer cancel()
 
-	// Connect() is also available using context.Background()
-	if err := client.ConnectContext(ctx); err != nil {
-		log.Fatalf("connect failed: %v", err)
-	}
-	defer client.Close()
+    if err := client.ConnectContext(ctx); err != nil {
+        log.Fatalf("connect failed: %v", err)
+    }
 
-	fmt.Printf("Connected (authenticated=%v): %s\n", client.IsAuthenticated(), client)
+    fmt.Println("Authenticated:", client.IsAuthenticated())
+    if info := client.ServerInfo(); info != nil {
+        fmt.Printf("Server v%s (proto v%d, role=%s, cluster=%s, caps=%v)\n",
+            info.ServerVersion, info.ProtocolVersion, info.Role, info.ClusterID, info.Capabilities)
+    }
 }
 ```
 
-### Pool Design & Idempotency Guarantee
-
-- **Thread-safe:** A single `*Client` is safe to share concurrently across goroutines.
-- **Low-latency wire transport:** Underlying TCP sockets explicitly enable `SetNoDelay(true)` (`TCP_NODELAY`) before TLS handshakes, and frame encoding reuses pooled `*bytes.Buffer` builders (`sync.Pool`).
-- **Auto-healing without unsafe retries:** Idle pooled connections are reused LIFO. If acquiring an idle connection encounters a stale or dead socket, the pool transparently redials a fresh authenticated connection. **Once bytes of a command are written to a socket, the SDK never retries automatically**, preventing accidental duplicate execution of non-idempotent writes.
-- **Clean shutdown:** Calling `client.Close()` cancels in-flight dial/handshake contexts immediately, closes idle sockets, and wakes waiting acquirers with `ErrClientClosed`.
+> **Thread safety & idempotency:** A `*Client` is safe for concurrent use across goroutines. Degraded/idle-closed pool connections are automatically replaced on acquisition, and the client **never** retries a command after bytes have been written to the wire so non-idempotent mutations are never duplicated.
 
 ---
 
-## 3. Complete Reference (All 27 Commands)
+## 3. Complete API Reference with Runnable Examples
 
-> **Response Convention in Go:**
-> - `CollectionList` and `CollectionIndexList` return `([]string, error)` and convert non-OK server statuses directly into `*ServerError`.
-> - `CollectionItemGet` and `Tx.CollectionItemGet` return `(*GetResult, error)`. Check `res.Found()` and decode with `res.Value(&dst)`.
-> - All other command methods return `(*CommandResponse, error)`. Network, timeout, context, and framing errors are returned in `err`. Logical server responses (`StatusNotFound`, `StatusError`, `StatusBadRequest`, `StatusUnauthorized`) are returned in `resp` where `!resp.OK()` and `resp.Err()` returns a typed `*ServerError`.
-
-### Collections & Secondary Indexes
+### Collections, Industrial Indexes v2, Schemas & Maintenance
 
 ```go
-// Create a collection (auto-creates the primary _id index)
-resp, err := client.CollectionCreate("orders")
-if err != nil {
-	return err
-}
-if err := resp.Err(); err != nil {
-	return err
-}
+// Collections
+_, _ = client.CollectionCreate("orders")
+cols, _ := client.CollectionList()
+fmt.Println("Collections:", cols)
 
-// List accessible user collections
-collections, err := client.CollectionList()
-if err != nil {
-	return err
-}
-fmt.Println("Collections:", collections)
-
-// Create on-disk B-Tree secondary indexes (automatically backfilled across shards,
-// including auxiliary case-folded _idx_ci_ index for LIKE 'prefix%' queries)
+// Single-field ascending index (online 3-phase backfill)
 _, _ = client.CollectionIndexCreate("orders", "customer_id")
-_, _ = client.CollectionIndexCreate("orders", "amount")
-_, _ = client.CollectionIndexCreate("orders", "code")
-_, _ = client.CollectionIndexCreate("orders", "meta.tier")
-
-// List indexed fields on a collection
-indexes, err := client.CollectionIndexList("orders")
-if err != nil {
-	return err
-}
+indexes, _ := client.CollectionIndexList("orders")
 fmt.Println("Indexes:", indexes)
 
-// Drop a secondary index or drop an entire collection
-_, _ = client.CollectionIndexDelete("orders", "meta.tier")
+// Industrial v2 indexes via CollectionIndexCreateEx:
+// 1. Composite UNIQUE + Covering Index (org ASC, score DESC, INCLUDE email)
+_, _ = client.CollectionIndexCreateEx("orders", lunadb.IndexSpec{
+    Name: "idx_org_score_cov",
+    Fields: []lunadb.IndexFieldSpec{
+        {Field: "org", Direction: "asc"},
+        {Field: "score", Direction: "desc"},
+    },
+    Unique:  true,
+    Include: []string{"email"},
+})
+
+// 2. Multikey array index + Partial filter + TTL index
+_, _ = client.CollectionIndexCreateEx("orders", lunadb.IndexSpec{
+    Name:     "idx_tags",
+    Fields:   []lunadb.IndexFieldSpec{{Field: "tags", Direction: "asc"}},
+    Multikey: true,
+})
+_, _ = client.CollectionIndexCreateEx("orders", lunadb.IndexSpec{
+    Name:          "idx_active_amount",
+    Fields:        []lunadb.IndexFieldSpec{{Field: "amount", Direction: "asc"}},
+    PartialFilter: map[string]any{"field": "active", "op": "=", "value": true},
+})
+_, _ = client.CollectionIndexCreateEx("sessions", lunadb.IndexSpec{
+    Name:       "idx_session_ttl",
+    Fields:     []lunadb.IndexFieldSpec{{Field: "expires_at", Direction: "asc"}},
+    TTLSeconds: 86400,
+})
+
+// Optional strict BSON schema validation (pass nil to clear)
+minPrice := 0.0
+noExtra := false
+_, _ = client.CollectionSchemaSet("orders", &lunadb.CollectionSchema{
+    Mode:     "strict",
+    Required: []string{"customer_id", "amount"},
+    Properties: map[string]lunadb.PropertySchema{
+        "customer_id": {Type: "string"},
+        "status":      {Type: "string", Enum: []any{"open", "paid", "void"}},
+        "amount":      {Type: "number", Min: &minPrice},
+    },
+    AdditionalProperties: &noExtra,
+})
+schema, _ := client.CollectionSchemaGet("orders")
+fmt.Printf("Active schema: %+v\n", schema)
+
+// Persist optimizer statistics (_stats) and run LSM compaction (root only)
+stats, _ := client.CollectionAnalyze("orders")
+fmt.Printf("Analyzed %d indexes (~%d docs)\n", stats.AnalyzedIndexes, stats.EstimatedDocCount)
+_, _ = rootClient.Compact("orders") // or "" for full database
+
+// Delete index or collection
+_, _ = client.CollectionIndexDelete("orders", "idx_tags")
 _, _ = client.CollectionDelete("temp_collection")
 ```
 
@@ -157,455 +181,319 @@ _, _ = client.CollectionDelete("temp_collection")
 
 ### Single & Bulk CRUD
 
-#### `CollectionItemSet` (`MustNotExist` + Auto-UUID)
-
-`CollectionItemSet` inserts a document atomically and fails with `StatusError` if the explicit key already exists. Pass `""` as the key to let LunaDB generate a UUIDv4 automatically. The persisted document (including `_id`, `created_at`, and `updated_at`) is returned in `resp.RawData`.
-
 ```go
-// Insert with explicit key
-resp, err := client.CollectionItemSet("orders", "ord_100", map[string]any{
-	"customer_id": "cust_1",
-	"code":        "ORD-100",
-	"amount":      249.95,
-	"status":      "pending",
-	"meta":        map[string]any{"tier": "gold", "region": "EU"},
+// Set (MustNotExist; pass "" as key to auto-generate a UUID v4 _id)
+resp, err := client.CollectionItemSet("orders", "ord-100", map[string]any{
+    "customer_id": "cust-1",
+    "status":      "open",
+    "amount":      149.99,
 })
 if err != nil || !resp.OK() {
-	log.Fatalf("set failed: err=%v server=%v", err, resp.Err())
+    log.Fatal(err, resp.Err())
 }
 
-// Insert with auto-generated UUID key
-autoResp, err := client.CollectionItemSet("orders", "", map[string]any{
-	"customer_id": "cust_1",
-	"code":        "ORD-AUTO",
-	"amount":      50.0,
-	"status":      "paid",
-})
-if err == nil && autoResp.OK() {
-	var created map[string]any
-	_ = autoResp.BSON(&created)
-	fmt.Println("Generated _id:", created["_id"])
-}
-```
-
-#### `CollectionItemGet` (`GetResult.Found()` & `GetResult.Value`)
-
-```go
-res, err := client.CollectionItemGet("orders", "ord_100")
+// Get (returns Found() == false on StatusNotFound without transport error)
+res, err := client.CollectionItemGet("orders", "ord-100")
 if err != nil {
-	return err
+    log.Fatal(err)
 }
-if !res.Found() {
-	fmt.Println("Document not found:", res.Message)
-} else {
-	var doc map[string]any
-	if err := res.Value(&doc); err != nil {
-		return err
-	}
-	fmt.Println("Retrieved order:", doc["code"], doc["amount"])
-}
-```
-
-#### `CollectionItemUpdate` & `CollectionItemDelete`
-
-```go
-// Shallow partial update (preserves _id and created_at, refreshes updated_at)
-updResp, err := client.CollectionItemUpdate("orders", "ord_100", map[string]any{
-	"status": "paid",
-})
-if err == nil && updResp.OK() {
-	var updated map[string]any
-	_ = updResp.BSON(&updated)
-	fmt.Println("Updated status:", updated["status"])
-}
-
-// Delete single document by key
-delResp, err := client.CollectionItemDelete("orders", "ord_100")
-if err != nil || !delResp.OK() {
-	fmt.Println("Delete issue:", err, delResp.Err())
-}
-```
-
-#### Bulk Operations (`SetMany`, `UpdateMany`, `DeleteMany`, `UpdateWhere`, `DeleteWhere`, `CollectionItemList`)
-
-```go
-// SetMany: high-throughput sharded batch insert
-_, err = client.CollectionItemSetMany("orders", []any{
-	map[string]any{"_id": "ord_1", "customer_id": "cust_1", "code": "ORD-001", "amount": 120.0, "status": "paid"},
-	map[string]any{"_id": "ord_2", "customer_id": "cust_1", "code": "ORD-002", "amount": 350.0, "status": "pending"},
-	map[string]any{"_id": "ord_3", "customer_id": "cust_2", "code": "ORD-003", "amount": 80.0, "status": "cancelled"},
-})
-
-// UpdateMany: use typed UpdateManyItem and inspect resp.FailedKeys()
-updManyResp, err := client.CollectionItemUpdateMany("orders", []any{
-	lunadb.UpdateManyItem{ID: "ord_2", Patch: map[string]any{"status": "paid"}},
-	lunadb.UpdateManyItem{ID: "non_existent", Patch: map[string]any{"status": "paid"}},
-})
-if err == nil && updManyResp.OK() {
-	failedKeys, _ := updManyResp.FailedKeys()
-	fmt.Println("Failed keys:", failedKeys) // ["non_existent"]
-}
-
-// UpdateWhere: patch all matching documents in bounded 10k-key chunks
-_, err = client.CollectionUpdateWhere("orders",
-	lunadb.Query{
-		Filter: map[string]any{"field": "status", "op": "=", "value": "pending"},
-	},
-	map[string]any{"status": "expired"},
-)
-
-// DeleteWhere: delete all matching documents in bounded 10k-key chunks
-_, err = client.CollectionDeleteWhere("orders", lunadb.Query{
-	Filter: map[string]any{"field": "status", "op": "=", "value": "cancelled"},
-})
-
-// DeleteMany: delete up to 100,000 keys in one call
-_, err = client.CollectionItemDeleteMany("orders", []string{"ord_1", "ord_2"})
-
-// CollectionItemList (root only): dump all documents in a collection
-listResp, err := rootClient.CollectionItemList("orders")
-if err == nil && listResp.OK() {
-	var allDocs []map[string]any
-	_ = listResp.UnmarshalResults(&allDocs)
-	fmt.Println("Total documents dumped:", len(allDocs))
-}
-```
-
----
-
-### Query Engine (Filters, Sorting, Aggregations, Lookups & `EXPLAIN`)
-
-LunaDB's query syntax uses plain operator strings (no `$` prefix):
-- **11 leaf operators:** `"="`, `"!="`, `">"`, `">="`, `"<"`, `"<="`, `"like"` (case-insensitive; `%` wildcard; `_` is matched literally), `"in"`, `"between"`, `"is null"`, `"is not null"`.
-- **3 logical operators:** `"and"`, `"or"`, `"not"`.
-- **Pagination defaults:** Document queries with `Limit: nil` default to (and cap at) `1000` rows; passing a pointer to `0` (`limit := 0; Limit: &limit`) explicitly returns `[]`.
-
-#### Compound Filters, Dot-Notation, Sorting, Pagination & Projection
-
-```go
-limit := 25
-resp, err := client.CollectionQuery("orders", lunadb.Query{
-	Filter: map[string]any{
-		"and": []any{
-			map[string]any{"field": "code", "op": "like", "value": "ord-%"},
-			map[string]any{"field": "amount", "op": "between", "value": []any{100.0, 1000.0}},
-			map[string]any{"field": "meta.tier", "op": "in", "value": []any{"gold", "platinum"}},
-			map[string]any{
-				"or": []any{
-					map[string]any{"field": "status", "op": "=", "value": "paid"},
-					map[string]any{"field": "priority", "op": "is not null"},
-				},
-			},
-			map[string]any{
-				"not": map[string]any{"field": "notes", "op": "is null"},
-			},
-		},
-	},
-	OrderBy: []lunadb.OrderByClause{
-		{Field: "amount", Direction: "desc"},
-	},
-	Limit:      &limit,
-	Offset:     0,
-	Projection: []string{"_id", "code", "amount", "meta.tier"}, // _id included only when listed
-})
-if err != nil || !resp.OK() {
-	log.Fatalf("query failed: err=%v server=%v", err, resp.Err())
-}
-
-var rows []map[string]any
-if err := resp.UnmarshalResults(&rows); err != nil {
-	log.Fatal(err)
-}
-```
-
-#### `COUNT(*)`, `DISTINCT`, `GROUP BY`, All 5 Aggregations & `HAVING`
-
-```go
-// COUNT(*) using resp.Count()
-countResp, err := client.CollectionQuery("orders", lunadb.Query{
-	Filter: map[string]any{"field": "status", "op": "=", "value": "paid"},
-	Count:  true,
-})
-if err == nil && countResp.OK() {
-	total, err := countResp.Count()
-	fmt.Println("Paid orders:", total, err)
-}
-
-// DISTINCT (Index-Only scan when unfiltered on an indexed field)
-distResp, err := client.CollectionQuery("orders", lunadb.Query{
-	Distinct: "status",
-	OrderBy:  []lunadb.OrderByClause{{Field: "status", Direction: "asc"}},
-})
-if err == nil && distResp.OK() {
-	var statuses []string
-	_ = distResp.UnmarshalResults(&statuses)
-	fmt.Println("Statuses:", statuses)
-}
-
-// GROUP BY + typed Aggregation structs + HAVING
-aggResp, err := client.CollectionQuery("orders", lunadb.Query{
-	GroupBy: []string{"status"},
-	Aggregations: map[string]any{
-		"order_count": lunadb.Aggregation{Func: "count", Field: "*"},
-		"total_sales": lunadb.Aggregation{Func: "sum", Field: "amount"},
-		"avg_amount":  lunadb.Aggregation{Func: "avg", Field: "amount"},
-		"min_amount":  lunadb.Aggregation{Func: "min", Field: "amount"},
-		"max_amount":  lunadb.Aggregation{Func: "max", Field: "amount"},
-	},
-	Having:  map[string]any{"field": "total_sales", "op": ">=", "value": 500.0},
-	OrderBy: []lunadb.OrderByClause{{Field: "total_sales", Direction: "desc"}},
-})
-if err == nil && aggResp.OK() {
-	var stats []map[string]any
-	_ = aggResp.UnmarshalResults(&stats)
-	fmt.Println("Aggregated stats:", stats)
-}
-```
-
-#### 1-to-N `Lookups` (Single & Chained Joins) & `EXPLAIN`
-
-Every lookup populates `As` with an **array** (`[]` when unmatched). Chained lookups can join across fields produced by previous stages using dot-notation.
-
-```go
-// Chained 1-to-N lookup: orders -> customers -> regions
-limit := 20
-joinResp, err := client.CollectionQuery("orders", lunadb.Query{
-	Filter: map[string]any{"field": "status", "op": "=", "value": "paid"},
-	Lookups: []lunadb.LookupClause{
-		{
-			FromCollection: "customers",
-			LocalField:     "customer_id",
-			ForeignField:   "_id",
-			As:             "customer_docs",
-		},
-		{
-			FromCollection: "regions",
-			LocalField:     "customer_docs.region_id",
-			ForeignField:   "_id",
-			As:             "region_docs",
-		},
-	},
-	Limit: &limit,
-})
-if err == nil && joinResp.OK() {
-	var joined []map[string]any
-	_ = joinResp.UnmarshalResults(&joined)
-	fmt.Printf("Joined %d orders\n", len(joined))
-}
-
-// EXPLAIN execution plan
-explainResp, err := client.CollectionQuery("orders", lunadb.Query{
-	Filter:  map[string]any{"field": "code", "op": "like", "value": "ORD-00%"},
-	Explain: true,
-})
-if err == nil && explainResp.OK() {
-	var plans []map[string]any
-	_ = explainResp.UnmarshalResults(&plans)
-	fmt.Printf("Plan: %+v\n", plans[0])
-}
-```
-
----
-
-### BSON Types in Go
-
-Use Go structs with `bson` tags, `bson.M`, or `map[string]any`. `int64` values beyond `2^53` and `primitive.DateTime` (UTC) round-trip natively without precision loss:
-
-```go
-import (
-	"time"
-	"go.mongodb.org/mongo-driver/bson"
-	"go.mongodb.org/mongo-driver/bson/primitive"
-)
-
-type LedgerEvent struct {
-	ID        string             `bson:"_id,omitempty"`
-	Snowflake int64              `bson:"snowflake"`
-	Amount    float64            `bson:"amount"`
-	Active    bool               `bson:"active"`
-	Recorded  primitive.DateTime `bson:"recorded"`
-	Payload   primitive.Binary   `bson:"payload"`
-	Tags      []string           `bson:"tags"`
-	Note      *string            `bson:"note"` // nil serializes as BSON null
-}
-
-evt := LedgerEvent{
-	Snowflake: 9007199254740993, // Exact int64 > 2^53
-	Amount:    199.99,
-	Active:    true,
-	Recorded:  primitive.NewDateTimeFromTime(time.Now().UTC()),
-	Payload:   primitive.Binary{Subtype: 0x00, Data: []byte{0xde, 0xad, 0xbe, 0xef}},
-	Tags:      []string{"audit", "v2"},
-}
-
-_, _ = client.CollectionItemSet("ledger", "evt_1", evt)
-res, _ := client.CollectionItemGet("ledger", "evt_1")
 if res.Found() {
-	var decoded LedgerEvent
-	_ = res.Value(&decoded)
-	fmt.Println("Exact snowflake:", decoded.Snowflake)
+    var doc bson.M
+    if err := res.Value(&doc); err != nil {
+        log.Fatal(err)
+    }
+    fmt.Println("Loaded:", doc)
 }
+
+// Partial Update (preserves _id & created_at, refreshes updated_at)
+_, _ = client.CollectionItemUpdate("orders", "ord-100", map[string]any{"status": "paid"})
+
+// Bulk SetMany, UpdateMany (with FailedKeys), DeleteMany
+_, _ = client.CollectionItemSetMany("orders", []any{
+    map[string]any{"_id": "ord-101", "customer_id": "cust-1", "amount": 50.0},
+    map[string]any{"_id": "ord-102", "customer_id": "cust-2", "amount": 75.0},
+})
+
+updResp, _ := client.CollectionItemUpdateMany("orders", []any{
+    lunadb.UpdateManyItem{ID: "ord-101", Patch: map[string]any{"status": "paid"}},
+    lunadb.UpdateManyItem{ID: "missing-id", Patch: map[string]any{"status": "paid"}},
+})
+failedKeys, _ := updResp.FailedKeys()
+fmt.Println("Failed keys:", failedKeys)
+
+_, _ = client.CollectionItemDeleteMany("orders", []string{"ord-101", "ord-102"})
+
+// Conditional UpdateWhere & DeleteWhere
+_, _ = client.CollectionUpdateWhere("orders", lunadb.Query{
+    Filter: map[string]any{"field": "status", "op": "=", "value": "open"},
+}, map[string]any{"status": "expired"})
+_, _ = client.CollectionDeleteWhere("orders", lunadb.Query{
+    Filter: map[string]any{"field": "status", "op": "=", "value": "expired"},
+})
+
+// Root-only full collection stream
+listResp, _ := rootClient.CollectionItemList("orders")
+var allDocs []bson.M
+_ = listResp.UnmarshalResults(&allDocs)
+
+// Delete single document
+_, _ = client.CollectionItemDelete("orders", "ord-100")
 ```
 
 ---
 
-### ACID Transactions (`Tx`)
-
-`Begin` / `BeginContext` pins one pooled TLS connection to a `*Tx` until `Commit` or `Rollback` completes. Every `*Tx` method is mutex-serialized and safe for concurrent calls on the same transaction handle.
-
-Available `*Tx` methods (each also provides a `*Context(ctx, ...)` variant):
-- `tx.ID() string`
-- `tx.CollectionItemGet(col, key)` (**Read-Your-Own-Writes**)
-- `tx.CollectionItemSet(col, key, val)`
-- `tx.CollectionItemSetMany(col, items)`
-- `tx.CollectionItemUpdate(col, key, patch)`
-- `tx.CollectionItemUpdateMany(col, items)`
-- `tx.CollectionItemDelete(col, key)`
-- `tx.CollectionItemDeleteMany(col, keys)`
-- `tx.CollectionUpdateWhere(col, query, patch)`
-- `tx.CollectionDeleteWhere(col, query)`
-- `tx.Commit()` / `tx.Rollback()` (`Rollback` on an already-closed `Tx` is a safe no-op returning `(nil, nil)`)
-
-#### Error Symmetry Inside Transactions
-
-- **Logical server errors** (`StatusError`, `StatusNotFound`, `StatusBadRequest`, RBAC `StatusUnauthorized`) keep the transaction **open** and the connection **alive**, letting `defer tx.Rollback()` abort cleanly.
-- **Transport/framing/context errors, `StatusBadCommand`, or revoked sessions** immediately mark `Tx` closed, close the underlying socket (triggering automatic server-side rollback), and release the pool slot once.
+### Query Engine, Keyset Cursors, External Sort & EXPLAIN
 
 ```go
-tx, err := client.BeginContext(ctx)
+limit := 20
+
+// 1. Complex filter (and / or / not, dot notation, between, in, like, is not null)
+//    + ORDER BY + Projection + Keyset Cursor + QueryBudget options
+qResp, err := client.CollectionQuery("orders", lunadb.Query{
+    Filter: map[string]any{
+        "and": []any{
+            map[string]any{"field": "status", "op": "=", "value": "paid"},
+            map[string]any{"field": "amount", "op": "between", "value": []any{100, 5000}},
+            map[string]any{"field": "meta.region", "op": "in", "value": []any{"us", "eu"}},
+            map[string]any{"field": "code", "op": "like", "value": "ORD-%"},
+            map[string]any{"field": "notes", "op": "is not null"},
+            map[string]any{"not": map[string]any{"field": "flagged", "op": "=", "value": true}},
+        },
+    },
+    OrderBy:      []lunadb.OrderByClause{{Field: "amount", Direction: "desc"}},
+    Limit:        &limit,
+    Projection:   []string{"_id", "customer_id", "amount", "meta.region"},
+    MaxTimeMs:    5000,
+    AllowDiskUse: true,
+})
+if err == nil && qResp.OK() {
+    var page []bson.M
+    _ = qResp.UnmarshalResults(&page)
+    nextCursor := qResp.NextCursor() // Pass as AfterCursor for O(log N) next page
+    fmt.Printf("Got %d docs, nextCursor=%q\n", len(page), nextCursor)
+}
+
+// 2. COUNT(*) & DISTINCT
+cntResp, _ := client.CollectionQuery("orders", lunadb.Query{
+    Filter: map[string]any{"field": "status", "op": "=", "value": "paid"},
+    Count:  true,
+})
+totalPaid, _ := cntResp.Count()
+fmt.Println("Paid orders:", totalPaid)
+
+distResp, _ := client.CollectionQuery("orders", lunadb.Query{Distinct: "status"})
+var statuses []string
+_ = distResp.UnmarshalResults(&statuses)
+
+// 3. GROUP BY + Aggregations (count, sum, avg, min, max) + HAVING
+aggResp, _ := client.CollectionQuery("orders", lunadb.Query{
+    GroupBy: []string{"status"},
+    Aggregations: map[string]any{
+        "orders_count": lunadb.Aggregation{Func: "count", Field: "*"},
+        "total_amount": lunadb.Aggregation{Func: "sum", Field: "amount"},
+        "avg_amount":   lunadb.Aggregation{Func: "avg", Field: "amount"},
+        "min_amount":   lunadb.Aggregation{Func: "min", Field: "amount"},
+        "max_amount":   lunadb.Aggregation{Func: "max", Field: "amount"},
+    },
+    Having: map[string]any{"field": "orders_count", "op": ">=", "value": 10},
+})
+var groups []bson.M
+_ = aggResp.UnmarshalResults(&groups)
+
+// 4. Single & Chained 1-to-N Lookups (always returns an array in target "as" field)
+joinResp, _ := client.CollectionQuery("customers", lunadb.Query{
+    Limit: &limit,
+    Lookups: []lunadb.LookupClause{
+        {FromCollection: "orders", LocalField: "_id", ForeignField: "customer_id", As: "orders"},
+    },
+})
+var joined []bson.M
+_ = joinResp.UnmarshalResults(&joined)
+
+// 5. EXPLAIN query execution plan
+expResp, _ := client.CollectionQuery("orders", lunadb.Query{
+    Filter:  map[string]any{"field": "code", "op": "like", "value": "ORD-%"},
+    Explain: true,
+})
+var plan bson.M
+_ = expResp.BSON(&plan)
+fmt.Println("EXPLAIN plan:", plan)
+```
+
+---
+
+### BSON Type Fidelity (`int64 > 2^53`)
+
+Go's native `int64`, `float64`, `bool`, `string`, `primitive.DateTime`, `primitive.Binary`, `nil`, slices, and structs serialize directly to BSON with exact 64-bit integer preservation:
+
+```go
+const hugeInt64 int64 = 9007199254740993 // 2^53 + 1 (exact!)
+_, _ = client.CollectionItemSet("ledger", "k1", bson.M{
+    "snowflake_id": hugeInt64,
+    "created_utc":  primitive.NewDateTimeFromTime(time.Now().UTC()),
+    "raw_bytes":    primitive.Binary{Subtype: 0x00, Data: []byte{0xDE, 0xAD, 0xBE, 0xEF}},
+    "optional":     nil,
+})
+```
+
+---
+
+### MVCC Snapshot Isolation Transactions & `RunInTx`
+
+#### Idiomatic Automatic Retry on `ErrMVCCConflict` (`RunInTx`)
+
+`RunInTx` starts a transaction, commits on success, rolls back automatically on error, and retries with exponential jittered backoff whenever another concurrent writer wins with `ErrMVCCConflict`:
+
+```go
+err := client.RunInTx(ctx, func(tx *lunadb.Tx) error {
+    res, err := tx.CollectionItemGet("accounts", "acc-1")
+    if err != nil {
+        return err
+    }
+    var acc struct {
+        Balance int64 `bson:"balance"`
+    }
+    if err := res.Value(&acc); err != nil {
+        return err
+    }
+    resp, err := tx.CollectionItemUpdate("accounts", "acc-1", map[string]any{
+        "balance": acc.Balance + 100,
+    })
+    if err != nil {
+        return err
+    }
+    return resp.Err() // returns nil on StatusOK
+}, lunadb.RunInTxOptions{
+    TxOptions:   lunadb.TxOptions{TimeoutMs: 10000, MaxWriteBytes: 8 << 20},
+    MaxRetries:  6,
+    BaseBackoff: 10 * time.Millisecond,
+})
+```
+
+#### Explicit Manual Control (`Begin` / `BeginEx`)
+
+```go
+tx, err := client.BeginExContext(ctx, lunadb.TxOptions{
+    ReadOnly:      false,
+    TimeoutMs:     15000,
+    MaxWriteBytes: 16 << 20,
+})
 if err != nil {
-	return err
+    log.Fatal(err)
 }
-defer tx.Rollback() // Safe no-op after Commit() or transport abort
+defer tx.Rollback() // No-op if Commit() already succeeded
 
-fmt.Println("Started TX:", tx.ID())
+fmt.Println("Tx ID:", tx.ID())
+_, _ = tx.CollectionItemSet("accounts", "acc-2", map[string]any{"balance": int64(500)})
 
-resp, err := tx.CollectionItemSetContext(ctx, "accounts", "acc_1", map[string]any{"balance": 500})
-if err != nil || !resp.OK() {
-	return fmt.Errorf("tx set failed: err=%v server=%v", err, resp.Err())
-}
+// Read-Your-Own-Writes inside the transaction
+got, _ := tx.CollectionItemGet("accounts", "acc-2")
+fmt.Println("RYW found:", got.Found())
 
-// Read-Your-Own-Writes before Commit
-preview, err := tx.CollectionItemGetContext(ctx, "accounts", "acc_1")
-if err != nil || !preview.Found() {
-	return fmt.Errorf("tx RYW get failed: %v", err)
-}
-var acc map[string]any
-_ = preview.Value(&acc)
-fmt.Println("Uncommitted balance:", acc["balance"])
+// Bulk & conditional writes inside the transaction
+_, _ = tx.CollectionItemSetMany("accounts", []any{map[string]any{"_id": "acc-3", "balance": int64(250)}})
+_, _ = tx.CollectionItemUpdateMany("accounts", []any{lunadb.UpdateManyItem{ID: "acc-3", Patch: map[string]any{"balance": int64(300)}}})
+_, _ = tx.CollectionUpdateWhere("accounts", lunadb.Query{Filter: map[string]any{"field": "balance", "op": "<", "value": 0}}, map[string]any{"flagged": true})
+_, _ = tx.CollectionDeleteWhere("accounts", lunadb.Query{Filter: map[string]any{"field": "deleted", "op": "=", "value": true}})
 
-updResp, err := tx.CollectionItemUpdateContext(ctx, "accounts", "acc_1", map[string]any{"balance": 650})
-if err != nil || !updResp.OK() {
-	return fmt.Errorf("tx update failed: err=%v server=%v", err, updResp.Err())
-}
-
-commitResp, err := tx.CommitContext(ctx)
-if err != nil || !commitResp.OK() {
-	return fmt.Errorf("tx commit failed: err=%v server=%v", err, commitResp.Err())
+if cResp, err := tx.CommitContext(ctx); err != nil || !cResp.OK() {
+    log.Fatalf("commit failed: err=%v serverErr=%v", err, cResp.Err())
 }
 ```
 
+> **Logical vs. Transport Error Semantics in `Tx`:** Logical server errors (e.g., `StatusNotFound`, `ErrSchemaViolation`, `ErrKeyExists`) keep the transaction open and socket alive until `tx.Rollback()`. Transport/framing errors, `StatusBadCommand`, or revoked sessions immediately close the socket and mark `tx` closed.
+
 ---
 
-### User Administration, Backup & Restore
-
-- `UserCreate`, `UserUpdate`, and `UserDelete` require `root` or an account with explicit `"_system": "write"` permission.
-- `ChangeUserPassword`, `Backup`, `Restore`, and `CollectionItemList` are strictly **`root`-only** (requiring a `localhost` connection to the server).
+### Administration, RBAC, Fast-Auth Tokens & Backups
 
 ```go
-// Create an RBAC user (password <= 72 UTF-8 bytes)
-_, err = rootClient.UserCreate("analyst", "ReadOnly!2026", map[string]string{
-	"orders":    "read",
-	"customers": "read",
-})
-
-// Replace a non-root user's permissions (live sessions refresh immediately)
-_, err = rootClient.UserUpdate("analyst", map[string]string{
-	"orders":    "write",
-	"customers": "read",
-})
-
-// Rotate a user's password (root only; invalidates active sessions immediately)
-_, err = rootClient.ChangeUserPassword("analyst", "RotatedPass!2026")
-
-// Delete a non-root user (immediately revokes active sessions)
-_, err = rootClient.UserDelete("analyst")
-
-// Trigger an atomic cross-shard hot backup (root only)
-bkpResp, err := rootClient.Backup()
-if err == nil && bkpResp.OK() {
-	fmt.Println(bkpResp.Message)
+// Fast-Auth: issue an HMAC-SHA256 session token and connect another client without bcrypt overhead
+tok, err := client.IssueAuthToken(600) // 600s TTL
+if err == nil {
+    fastClient := lunadb.NewClient(lunadb.ClientOptions{
+        Host:           "localhost",
+        Port:           5876,
+        Token:          tok.Token,
+        ServerCertPath: "certificates/server.crt",
+    })
+    _ = fastClient.Connect()
+    defer fastClient.Close()
 }
 
-// Restore from a filename located inside the server's backups/ directory (root only)
-rstResp, err := rootClient.Restore("lunadb_backup_20261210_120000_123456_1.db")
-if err == nil && rstResp.OK() {
-	fmt.Println(rstResp.Message)
-}
+// RBAC user management (requires root or _system:write)
+_, _ = rootClient.UserCreate("analytics", "StrongPass#2026", map[string]string{
+    "orders":    "read",
+    "customers": "read",
+})
+_, _ = rootClient.UserUpdate("analytics", map[string]string{"orders": "write"})
+_, _ = rootClient.ChangeUserPassword("analytics", "RotatedPass#2026") // root-only (localhost)
+_, _ = rootClient.UserDelete("analytics")
+
+// Non-blocking online .tar.zst backup & SHA-256 verified restore (root only)
+bResp, _ := rootClient.Backup()
+fmt.Println("Backup result:", bResp.Message)
+_, _ = rootClient.Restore("backup_20261210_120000.tar.zst")
 ```
 
 ---
 
 ## 4. `*Context` Variants, Cancellation & Error Handling
 
-Every network-facing method on `*Client` and `*Tx` has a `*Context(ctx context.Context, ...)` counterpart. Cancelling `ctx` or exceeding its deadline interrupts active socket I/O immediately, closes and discards the in-flight socket (preventing unread response bytes from poisoning the pool), and returns `ctx.Err()` (`context.Canceled` or `context.DeadlineExceeded`).
+Every method on `*Client` and `*Tx` has a `*Context(ctx, ...)` counterpart honoring deadlines and cancellation without leaking pool slots, sockets, or goroutines.
+
+### Sentinel & Structured Server Errors
+
+`resp.Err()` decodes Protocol v2 `StructuredError` metadata into `*lunadb.ServerError` (`StatusCode`, `Status`, `Message`, `Code`, `Retryable`, `Details`), whose `Unwrap()` matches typed sentinel errors via `errors.Is`:
+
+| Sentinel Error | Structured Code / Origin | Meaning |
+|---|---|---|
+| `ErrClientClosed` | Client | Operation attempted on a closed `Client`. |
+| `ErrClientNotConnected` | Client | Operation attempted before `Connect()` succeeded. |
+| `ErrTxClosed` | Client | Operation attempted on an already committed or rolled-back `Tx`. |
+| `ErrAuthFailed` | `ERR_AUTH_INVALID` / Auth | Authentication failed or session was invalidated. |
+| `ErrInvalidCredentials` | Client validation | Credentials violate server wire/bcrypt limits (`<= 72 B` password). |
+| `ErrPayloadTooLarge` | Client validation | Payload exceeds wire protocol anti-OOM limits. |
+| `ErrProtocol` | Wire framing | Framing error or unexpected server protocol violation. |
+| `ErrNoData` | Decoder | Attempted to decode an empty response payload. |
+| `ErrMVCCConflict` | `ERR_MVCC_CONFLICT` | Concurrent MVCC write-write conflict (`Retryable: true`). |
+| `ErrUniqueViolation` | `ERR_UNIQUE_VIOLATION` | Duplicate key in a `UNIQUE` simple or composite index. |
+| `ErrSchemaViolation` | `ERR_SCHEMA_VIOLATION` | Document failed collection BSON schema validation. |
+| `ErrReadOnlyReplica` | `ERR_READ_ONLY_REPLICA` | Write/DDL rejected by a read-only replica node. |
+| `ErrResourceExhausted` | `ERR_RESOURCE_EXHAUSTED` | Query memory cap or transaction write-set cap exceeded. |
+| `ErrTimeout` | `ERR_TIMEOUT` | Server-side query or transaction timeout exceeded. |
+| `ErrDiskFull` | `ERR_DISK_FULL` | Server free disk space dropped below safety watermark. |
+| `ErrKeyExists` | `ERR_KEY_EXISTS` | `Set` attempted to insert an already-existing `_id`. |
+| `ErrReadOnlyTx` | `ERR_READ_ONLY_TX` | Write attempted inside a `ReadOnly: true` transaction. |
 
 ```go
-ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-defer cancel()
-
-resp, err := client.CollectionQueryContext(ctx, "orders", lunadb.Query{Count: true})
+resp, err := client.CollectionItemSet("users", "u1", doc)
 if err != nil {
-	if errors.Is(err, context.DeadlineExceeded) {
-		log.Println("Query timed out")
-	} else if errors.Is(err, lunadb.ErrClientClosed) {
-		log.Println("Client already closed")
-	}
-	return err
+    // Transport, cancellation, or client validation error
+    log.Fatal(err)
 }
-
-if srvErr := resp.Err(); srvErr != nil {
-	var se *lunadb.ServerError
-	if errors.As(srvErr, &se) {
-		log.Printf("Server rejected command [%d %s]: %s", se.StatusCode, se.Status, se.Message)
-	}
-	return srvErr
+if sErr := resp.Err(); sErr != nil {
+    if errors.Is(sErr, lunadb.ErrUniqueViolation) {
+        fmt.Println("Duplicate email!")
+    }
+    var se *lunadb.ServerError
+    if errors.As(sErr, &se) {
+        fmt.Printf("Code=%s Retryable=%v Msg=%s\n", se.Code, se.Retryable, se.Message)
+    }
 }
 ```
-
-### Sentinel Errors, `*ServerError` & Status Constants
-
-| Symbol | Type | Meaning |
-|---|---|---|
-| `ErrClientClosed` | `error` | Operation attempted on a closed `*Client`. |
-| `ErrClientNotConnected` | `error` | Operation attempted before `Connect` / `ConnectContext` succeeded. |
-| `ErrTxClosed` | `error` | Operation attempted on a committed, rolled-back, or transport-aborted `*Tx`. |
-| `ErrAuthFailed` | `error` | Server rejected authentication during `Connect` or connection redial. |
-| `ErrInvalidCredentials` | `error` | Client-side validation failed (e.g., password exceeds `MaxBcryptPasswordBytes` = `72` bytes). |
-| `ErrPayloadTooLarge` | `error` | Request or response exceeds protocol safety bounds (`MaxStringLen` `32 MB`, `MaxBytesLen` `64 MB`, `MaxDeleteKeysCount` `100,000`, `MaxTotalPayloadLen` `160 MB`). |
-| `ErrProtocol` | `error` | Malformed wire frame or unexpected EOF from server. |
-| `ErrNoData` | `error` | Attempted to decode BSON from an empty response payload (`len(RawData) == 0`). |
-| `*ServerError` | `struct` | Typed non-OK server response returned by `resp.Err()` (`StatusCode`, `Status`, `Message`), inspectable via `errors.As`. |
-| `StatusOK` .. `StatusBadRequest` | `byte` (`1..6`) | Constants `StatusOK` (`1`), `StatusNotFound` (`2`), `StatusError` (`3`), `StatusBadCommand` (`4`), `StatusUnauthorized` (`5`), `StatusBadRequest` (`6`). |
 
 ---
 
 ## 5. Testing
 
-Run the full test suite (unit tests plus real-server integration tests if the sibling `../LunaDB` repository is present; otherwise integration tests skip cleanly via `t.Skip`):
-
 ```bash
+# Unit tests (no running server required; integration tests skip cleanly if ../LunaDB is absent)
+CGO_ENABLED=0 go build ./...
+CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build ./...
+CGO_ENABLED=0 go vet ./...
 go test -v -count=1 ./...
-```
 
-Run with Go's race detector (requires CGO enabled):
-
-```bash
+# With Go race detector (requires CGO / GCC)
 go test -race -count=1 ./...
-```
-
-Point integration tests to a custom `LunaDB` source directory (compiled into an isolated temporary directory without touching `LunaDB/data/`):
-
-```bash
-LUNADB_SERVER_DIR=/path/to/LunaDB go test -v -count=1 ./...
 ```

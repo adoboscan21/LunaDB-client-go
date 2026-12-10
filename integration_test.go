@@ -1,12 +1,14 @@
 package client
 
 import (
+	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/pem"
+	"errors"
 	"fmt"
 	"math/big"
 	"net"
@@ -15,6 +17,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -86,7 +89,7 @@ func startRealLunaDBServer(t *testing.T) (port int, certPath string, rootPass, a
 	srvCmd.Dir = workDir
 	srvCmd.Env = append(os.Environ(),
 		fmt.Sprintf("LUNADB_PORT=127.0.0.1:%d", port),
-		"LUNADB_NUM_SHARDS=4",
+		"LUNADB_MIN_FREE_DISK_MB=0",
 		"LUNADB_WORKER_POOL_SIZE=32",
 		"LUNADB_ROOT_PASSWORD="+rootPass,
 		"LUNADB_ADMIN_PASSWORD="+adminPass,
@@ -372,7 +375,7 @@ func TestIntegrationAgainstRealLunaDBServer(t *testing.T) {
 	if err != nil || !bkResp.OK() {
 		t.Fatalf("Backup failed: resp=%v err=%v", bkResp, err)
 	}
-	re := regexp.MustCompile(`'([^']+\.db)'`)
+	re := regexp.MustCompile(`'([^']+\.tar\.zst)'`)
 	matches := re.FindStringSubmatch(bkResp.Message)
 	if len(matches) != 2 {
 		t.Fatalf("could not parse backup filename from message: %q", bkResp.Message)
@@ -390,9 +393,190 @@ func TestIntegrationAgainstRealLunaDBServer(t *testing.T) {
 		t.Fatalf("expected ord-post-backup absent after Restore, got found=%v err=%v", postGet.Found(), err)
 	}
 
-	// 6. Drop secondary index and drop collections cleanly
+	// 6. Protocol v2 features: ServerInfo, IndexCreateEx (UNIQUE + Composite Covering), Schema, Analyze, Keyset Cursor, MVCC RunInTx, Token Auth, Compact
+	info := adminClient.ServerInfo()
+	if info == nil || info.ProtocolVersion != 2 || info.ServerVersion != "2.0.0" {
+		t.Fatalf("expected Protocol v2 ServerInfo, got %+v", info)
+	}
+
+	if resp, err := adminClient.CollectionCreate("v2_users"); err != nil || !resp.OK() {
+		t.Fatalf("CollectionCreate(v2_users) failed: resp=%v err=%v", resp, err)
+	}
+	// UNIQUE index
+	if resp, err := adminClient.CollectionIndexCreateEx("v2_users", IndexSpec{
+		Name:   "idx_email_uniq",
+		Fields: []IndexFieldSpec{{Field: "email", Direction: "asc"}},
+		Unique: true,
+	}); err != nil || !resp.OK() {
+		t.Fatalf("CollectionIndexCreateEx UNIQUE failed: resp=%v err=%v", resp, err)
+	}
+	// Composite covering index
+	if resp, err := adminClient.CollectionIndexCreateEx("v2_users", IndexSpec{
+		Name:    "idx_org_score",
+		Fields:  []IndexFieldSpec{{Field: "org", Direction: "asc"}, {Field: "score", Direction: "desc"}},
+		Include: []string{"email"},
+	}); err != nil || !resp.OK() {
+		t.Fatalf("CollectionIndexCreateEx composite covering failed: resp=%v err=%v", resp, err)
+	}
+	// Strict Schema validation
+	minScore := 0.0
+	if resp, err := adminClient.CollectionSchemaSet("v2_users", &CollectionSchema{
+		Mode:     "strict",
+		Required: []string{"org", "score"},
+		Properties: map[string]PropertySchema{
+			"org":   {Type: "string"},
+			"score": {Type: "number", Min: &minScore},
+		},
+	}); err != nil || !resp.OK() {
+		t.Fatalf("CollectionSchemaSet failed: resp=%v err=%v", resp, err)
+	}
+	gotSchema, err := adminClient.CollectionSchemaGet("v2_users")
+	if err != nil || gotSchema == nil || gotSchema.Mode != "strict" {
+		t.Fatalf("CollectionSchemaGet mismatch: schema=%+v err=%v", gotSchema, err)
+	}
+	// Schema violation must unwrap to ErrSchemaViolation
+	badSchemaResp, err := adminClient.CollectionItemSet("v2_users", "bad-1", bson.M{"org": "acme", "score": -10})
+	if err != nil || badSchemaResp.OK() || !errors.Is(badSchemaResp.Err(), ErrSchemaViolation) {
+		t.Fatalf("expected ErrSchemaViolation, got resp=%v err=%v", badSchemaResp, err)
+	}
+
+	// Seed 15 docs and test UNIQUE violation + Analyze + Cursor Pagination
+	for i := 1; i <= 15; i++ {
+		resp, err := adminClient.CollectionItemSet("v2_users", fmt.Sprintf("u-%02d", i), bson.M{
+			"org":   "acme",
+			"email": fmt.Sprintf("u%02d@acme.test", i),
+			"score": int64(i * 10),
+		})
+		if err != nil || !resp.OK() {
+			t.Fatalf("seed v2_users %d failed: resp=%v err=%v", i, resp, err)
+		}
+	}
+	dupResp, err := adminClient.CollectionItemSet("v2_users", "u-dup", bson.M{
+		"org": "acme", "email": "u01@acme.test", "score": int64(1),
+	})
+	if err != nil || dupResp.OK() || !errors.Is(dupResp.Err(), ErrUniqueViolation) {
+		t.Fatalf("expected ErrUniqueViolation, got resp=%v err=%v", dupResp, err)
+	}
+
+	anRes, err := adminClient.CollectionAnalyze("v2_users")
+	if err != nil || anRes.AnalyzedIndexes < 2 {
+		t.Fatalf("CollectionAnalyze failed: res=%+v err=%v", anRes, err)
+	}
+
+	// Keyset cursor pagination across 15 rows (limit 6 -> 3 pages: 6+6+3)
+	lim := 6
+	cursor := ""
+	totalCursorRows := 0
+	for {
+		qResp, qErr := adminClient.CollectionQuery("v2_users", Query{
+			Filter:      map[string]any{"field": "org", "op": "=", "value": "acme"},
+			OrderBy:     []OrderByClause{{Field: "score", Direction: "desc"}},
+			Projection:  []string{"_id", "score", "email"},
+			Limit:       &lim,
+			AfterCursor: cursor,
+		})
+		if qErr != nil || !qResp.OK() {
+			t.Fatalf("cursor query failed: resp=%v err=%v", qResp, qErr)
+		}
+		var page []bson.M
+		if err := qResp.UnmarshalResults(&page); err != nil {
+			t.Fatalf("UnmarshalResults failed: %v", err)
+		}
+		totalCursorRows += len(page)
+		cursor = qResp.NextCursor()
+		if cursor == "" {
+			break
+		}
+	}
+	if totalCursorRows != 15 {
+		t.Fatalf("expected 15 cursor-paginated rows, got %d", totalCursorRows)
+	}
+
+	// MVCC Snapshot Isolation: concurrent RunInTx updating same counter with auto-retry on ErrMVCCConflict
+	if resp, err := adminClient.CollectionItemSet("v2_users", "counter", bson.M{"org": "sys", "score": int64(0)}); err != nil || !resp.OK() {
+		t.Fatalf("seed counter failed: resp=%v err=%v", resp, err)
+	}
+	var txWG sync.WaitGroup
+	txErrs := make(chan error, 6)
+	for w := 0; w < 6; w++ {
+		txWG.Add(1)
+		go func() {
+			defer txWG.Done()
+			err := adminClient.RunInTx(context.Background(), func(tx *Tx) error {
+				res, gErr := tx.CollectionItemGet("v2_users", "counter")
+				if gErr != nil || !res.Found() {
+					return fmt.Errorf("get counter failed: %v", gErr)
+				}
+				var cur bson.M
+				if err := res.Value(&cur); err != nil {
+					return err
+				}
+				next := cur["score"].(int64) + 1
+				uResp, uErr := tx.CollectionItemUpdate("v2_users", "counter", bson.M{"score": next})
+				if uErr != nil {
+					return uErr
+				}
+				return uResp.Err()
+			}, RunInTxOptions{MaxRetries: 15, BaseBackoff: 5 * time.Millisecond})
+			if err != nil {
+				txErrs <- err
+			}
+		}()
+	}
+	txWG.Wait()
+	close(txErrs)
+	for e := range txErrs {
+		t.Fatalf("RunInTx concurrent increment failed: %v", e)
+	}
+	cntGet, _ := adminClient.CollectionItemGet("v2_users", "counter")
+	var cntDoc bson.M
+	_ = cntGet.Value(&cntDoc)
+	if cntDoc["score"] != int64(6) {
+		t.Fatalf("MVCC RunInTx lost update! expected score=6, got %v", cntDoc["score"])
+	}
+
+	// BeginEx ReadOnly rejects write with ErrReadOnlyTx
+	roTx, err := adminClient.BeginEx(TxOptions{ReadOnly: true})
+	if err != nil {
+		t.Fatalf("BeginEx ReadOnly failed: %v", err)
+	}
+	roResp, err := roTx.CollectionItemSet("v2_users", "ro-fail", bson.M{"org": "x", "score": 1})
+	if err != nil || roResp.OK() || !errors.Is(roResp.Err(), ErrReadOnlyTx) {
+		t.Fatalf("expected ErrReadOnlyTx, got resp=%v err=%v", roResp, err)
+	}
+	_, _ = roTx.Rollback()
+
+	// Fast-Auth: IssueAuthToken + connect fresh client using Token
+	tokRes, err := adminClient.IssueAuthToken(300)
+	if err != nil || tokRes.Token == "" {
+		t.Fatalf("IssueAuthToken failed: res=%+v err=%v", tokRes, err)
+	}
+	tokClient := NewClient(ClientOptions{
+		Host:           "127.0.0.1",
+		Port:           port,
+		Token:          tokRes.Token,
+		ServerCertPath: certPath,
+		PoolSize:       1,
+	})
+	if err := tokClient.Connect(); err != nil {
+		t.Fatalf("token client Connect failed: %v", err)
+	}
+	if _, err := tokClient.CollectionList(); err != nil {
+		t.Fatalf("token client CollectionList failed: %v", err)
+	}
+	_ = tokClient.Close()
+
+	// Root Compact
+	if resp, err := rootClient.Compact("v2_users"); err != nil || !resp.OK() {
+		t.Fatalf("Compact failed: resp=%v err=%v", resp, err)
+	}
+
+	// 7. Drop secondary index and drop collections cleanly
 	if resp, err := adminClient.CollectionIndexDelete("orders", "snowflake"); err != nil || !resp.OK() {
 		t.Fatalf("CollectionIndexDelete failed: resp=%v err=%v", resp, err)
+	}
+	if resp, err := adminClient.CollectionDelete("v2_users"); err != nil || !resp.OK() {
+		t.Fatalf("CollectionDelete(v2_users) failed: resp=%v err=%v", resp, err)
 	}
 	if resp, err := adminClient.CollectionDelete("orders"); err != nil || !resp.OK() {
 		t.Fatalf("CollectionDelete(orders) failed: resp=%v err=%v", resp, err)

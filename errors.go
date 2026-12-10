@@ -3,6 +3,7 @@ package client
 import (
 	"errors"
 	"fmt"
+	"strings"
 )
 
 var (
@@ -22,18 +23,94 @@ var (
 	ErrProtocol = errors.New("lunadb: protocol framing error")
 	// ErrNoData is returned when decoding an empty server response payload.
 	ErrNoData = errors.New("lunadb: no data to decode")
+
+	// Protocol v2 structured server sentinel errors (matchable via errors.Is).
+	ErrMVCCConflict      = errors.New("lunadb: mvcc write-write conflict")
+	ErrUniqueViolation   = errors.New("lunadb: unique index constraint violation")
+	ErrSchemaViolation   = errors.New("lunadb: collection schema validation failed")
+	ErrReadOnlyReplica   = errors.New("lunadb: node is a read-only replica")
+	ErrResourceExhausted = errors.New("lunadb: query or transaction resource budget exceeded")
+	ErrTimeout           = errors.New("lunadb: server operation timed out")
+	ErrDiskFull          = errors.New("lunadb: server free disk space below safety watermark")
+	ErrKeyExists         = errors.New("lunadb: key already exists")
+	ErrReadOnlyTx        = errors.New("lunadb: cannot write inside a read-only transaction")
 )
 
-// ServerError represents a non-OK logical status returned by the LunaDB server.
+// Protocol v2 structured error code strings returned by LunaDB v2.0+.
+const (
+	ErrCodeMVCCConflict      = "ERR_MVCC_CONFLICT"
+	ErrCodeUniqueViolation   = "ERR_UNIQUE_VIOLATION"
+	ErrCodeSchemaViolation   = "ERR_SCHEMA_VIOLATION"
+	ErrCodeTimeout           = "ERR_TIMEOUT"
+	ErrCodeResourceExhausted = "ERR_RESOURCE_EXHAUSTED"
+	ErrCodeReadOnlyReplica   = "ERR_READ_ONLY_REPLICA"
+	ErrCodeDiskFull          = "ERR_DISK_FULL"
+	ErrCodeKeyExists         = "ERR_KEY_EXISTS"
+	ErrCodeReadOnlyTx        = "ERR_READ_ONLY_TX"
+	ErrCodeAuthInvalid       = "ERR_AUTH_INVALID"
+)
+
+// ServerError represents a non-OK logical status returned by the LunaDB server,
+// including optional Protocol v2 structured error metadata.
 type ServerError struct {
 	StatusCode byte
 	Status     string
 	Message    string
+	Code       string
+	Retryable  bool
+	Details    map[string]any
 }
 
 func (e *ServerError) Error() string {
 	if e == nil {
 		return "<nil>"
 	}
+	if e.Code != "" {
+		return fmt.Sprintf("%s [%s]: %s", e.Status, e.Code, e.Message)
+	}
 	return fmt.Sprintf("%s: %s", e.Status, e.Message)
+}
+
+// Unwrap maps structured error codes (or message fallbacks) to typed sentinel errors for errors.Is().
+func (e *ServerError) Unwrap() error {
+	if e == nil {
+		return nil
+	}
+	switch e.Code {
+	case ErrCodeMVCCConflict:
+		return ErrMVCCConflict
+	case ErrCodeUniqueViolation:
+		return ErrUniqueViolation
+	case ErrCodeSchemaViolation:
+		return ErrSchemaViolation
+	case ErrCodeReadOnlyReplica:
+		return ErrReadOnlyReplica
+	case ErrCodeResourceExhausted:
+		return ErrResourceExhausted
+	case ErrCodeTimeout:
+		return ErrTimeout
+	case ErrCodeDiskFull:
+		return ErrDiskFull
+	case ErrCodeKeyExists:
+		return ErrKeyExists
+	case ErrCodeReadOnlyTx:
+		return ErrReadOnlyTx
+	case ErrCodeAuthInvalid:
+		return ErrAuthFailed
+	}
+	// Fallback matching for legacy/plain text messages
+	msg := strings.ToLower(e.Message)
+	switch {
+	case strings.Contains(msg, "mvcc write-write conflict"):
+		return ErrMVCCConflict
+	case strings.Contains(msg, "unique index constraint violation"):
+		return ErrUniqueViolation
+	case strings.Contains(msg, "schema validation failed"):
+		return ErrSchemaViolation
+	case strings.Contains(msg, "read-only replica"):
+		return ErrReadOnlyReplica
+	case strings.Contains(msg, "already exists"):
+		return ErrKeyExists
+	}
+	return nil
 }

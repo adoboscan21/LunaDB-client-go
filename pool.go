@@ -7,12 +7,15 @@ import (
 	"crypto/x509"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"os"
 	"strconv"
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"go.mongodb.org/mongo-driver/bson"
 )
 
 const (
@@ -56,6 +59,8 @@ type Client struct {
 	port           int
 	username       string
 	password       string
+	token          string
+	disableHello   bool
 	serverCertPath string
 	serverCertPEM  []byte
 	serverName     string
@@ -78,11 +83,14 @@ type Client struct {
 	idle          []*connWrapper
 	inUse         map[*connWrapper]struct{}
 	activeSlots   int
-	waiters       []*poolWaiter
-	authenticated atomic.Bool
+	waiters          []*poolWaiter
+	authenticated    atomic.Bool
+	serverV1Fallback atomic.Bool
+	serverInfo       *ServerInfo
 
 	// testDialHook allows unit tests to inject custom transports (e.g. net.Pipe) cleanly.
 	testDialHook func(ctx context.Context) (net.Conn, error)
+	forceHello   bool
 }
 
 // NewClient creates a new Client configured with ClientOptions.
@@ -124,6 +132,8 @@ func NewClient(opts ClientOptions) *Client {
 		port:           opts.Port,
 		username:       opts.Username,
 		password:       opts.Password,
+		token:          opts.Token,
+		disableHello:   opts.DisableHello,
 		serverCertPath: opts.ServerCertPath,
 		serverCertPEM:  certPEMCopy,
 		serverName:     opts.ServerName,
@@ -160,10 +170,17 @@ func (c *Client) validateCredentials() error {
 	c.mu.Lock()
 	user := c.username
 	pass := c.password
+	tok := c.token
 	c.mu.Unlock()
 
+	if tok != "" {
+		if uint64(len(tok)) > uint64(MaxTokenFieldLen) {
+			return fmt.Errorf("%w: token exceeds %d bytes", ErrInvalidCredentials, MaxTokenFieldLen)
+		}
+		return nil
+	}
 	if user == "" || pass == "" {
-		return fmt.Errorf("%w: username and password are required", ErrInvalidCredentials)
+		return fmt.Errorf("%w: username and password (or token) are required", ErrInvalidCredentials)
 	}
 	if uint64(len(user)) > uint64(MaxAuthFieldLen) {
 		return fmt.Errorf("%w: username exceeds %d bytes", ErrInvalidCredentials, MaxAuthFieldLen)
@@ -380,7 +397,9 @@ func (c *Client) dialAndAuth(ctx context.Context) (*connWrapper, error) {
 	tlsCfg := c.tlsConfig
 	user := c.username
 	pass := c.password
+	tok := c.token
 	dialHook := c.testDialHook
+	doHello := (!c.disableHello && !c.serverV1Fallback.Load()) && (dialHook == nil || c.forceHello)
 	c.mu.Unlock()
 
 	var dialCtx context.Context
@@ -437,6 +456,31 @@ func (c *Client) dialAndAuth(ctx context.Context) (*connWrapper, error) {
 		reader: bufio.NewReaderSize(rawConn, connReadBufSize),
 	}
 
+	if doHello {
+		if v1Fallback, hErr := c.performHello(dialCtx, cw); hErr != nil {
+			_ = cw.closeConn()
+			if v1Fallback {
+				c.serverV1Fallback.Store(true)
+				return c.dialAndAuth(ctx)
+			}
+			if c.baseCtx != nil && c.baseCtx.Err() != nil {
+				return nil, ErrClientClosed
+			}
+			return nil, hErr
+		}
+	}
+
+	if tok != "" {
+		if err := c.performTokenAuthentication(dialCtx, cw, tok); err != nil {
+			_ = cw.closeConn()
+			if c.baseCtx != nil && c.baseCtx.Err() != nil {
+				return nil, ErrClientClosed
+			}
+			return nil, err
+		}
+		return cw, nil
+	}
+
 	if err := c.performAuthentication(dialCtx, cw, user, pass); err != nil {
 		_ = cw.closeConn()
 		if c.baseCtx != nil && c.baseCtx.Err() != nil {
@@ -445,6 +489,71 @@ func (c *Client) dialAndAuth(ctx context.Context) (*connWrapper, error) {
 		return nil, err
 	}
 	return cw, nil
+}
+
+func (c *Client) performHello(ctx context.Context, cw *connWrapper) (v1Fallback bool, err error) {
+	helloBytes, err := bson.Marshal(bson.M{
+		"protocol_version": 2,
+		"client_name":      "LunaDB-client-go",
+		"client_version":   "2.0.0",
+		"capabilities": []string{
+			"structured_errors", "index_v2", "schema", "tx_options",
+			"auth_token", "cursor", "analyze", "compact",
+		},
+	})
+	if err != nil {
+		return false, err
+	}
+	fb, err := acquireFrameBuilder(cmdHello, func(fb *frameBuilder) error {
+		return fb.writeBytes(helloBytes)
+	})
+	if err != nil {
+		return false, err
+	}
+	defer releaseFrameBuilder(fb)
+
+	resp, err := c.roundTrip(ctx, cw, fb.buf.Bytes())
+	if err != nil {
+		if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+			return true, fmt.Errorf("hello closed by legacy server: %w", err)
+		}
+		return false, fmt.Errorf("hello exchange failed: %w", err)
+	}
+	if resp.StatusCode == StatusBadCommand {
+		return true, fmt.Errorf("server does not support Protocol v2 HELLO")
+	}
+	if !resp.OK() {
+		return false, fmt.Errorf("hello rejected: %w", resp.Err())
+	}
+	if len(resp.RawData) > 0 {
+		var info ServerInfo
+		if uErr := bson.Unmarshal(resp.RawData, &info); uErr == nil {
+			c.mu.Lock()
+			c.serverInfo = &info
+			c.mu.Unlock()
+		}
+	}
+	return false, nil
+}
+
+func (c *Client) performTokenAuthentication(ctx context.Context, cw *connWrapper, token string) error {
+	fb, err := acquireFrameBuilder(cmdAuthToken, func(fb *frameBuilder) error {
+		return fb.writeStringWithMax(token, MaxTokenFieldLen, "token")
+	})
+	if err != nil {
+		return err
+	}
+	defer releaseFrameBuilder(fb)
+
+	resp, err := c.roundTrip(ctx, cw, fb.buf.Bytes())
+	if err != nil {
+		return fmt.Errorf("token auth exchange failed: %w", err)
+	}
+	if resp.StatusCode == StatusOK {
+		cw.authenticatedUser = "token"
+		return nil
+	}
+	return fmt.Errorf("%w: %w", ErrAuthFailed, resp.Err())
 }
 
 func (c *Client) performAuthentication(ctx context.Context, cw *connWrapper, username, password string) error {
