@@ -1,0 +1,371 @@
+package client
+
+import (
+	"context"
+	"fmt"
+	"sync"
+
+	"go.mongodb.org/mongo-driver/bson"
+)
+
+// Tx represents an active multi-statement ACID transaction pinned to a single server connection.
+// All methods on Tx are safe for concurrent use; operations are serialized on the pinned connection.
+type Tx struct {
+	mu     sync.Mutex
+	client *Client
+	cw     *connWrapper
+	id     string
+	closed bool
+}
+
+// ID returns the server-assigned transaction identifier.
+func (t *Tx) ID() string {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.id
+}
+
+// Begin starts a new ACID transaction using context.Background().
+func (c *Client) Begin() (*Tx, error) {
+	return c.BeginContext(context.Background())
+}
+
+// BeginContext starts a new ACID transaction on a dedicated connection from the pool.
+func (c *Client) BeginContext(ctx context.Context) (*Tx, error) {
+	cw, err := c.acquireConn(ctx)
+	if err != nil {
+		return nil, err
+	}
+
+	var beginFrame = [1]byte{cmdBegin}
+	resp, rtErr := c.roundTrip(ctx, cw, beginFrame[:])
+	if rtErr != nil {
+		c.releaseConn(cw, false)
+		return nil, fmt.Errorf("failed to begin transaction: %w", rtErr)
+	}
+	if !resp.OK() {
+		healthy := !serverWillCloseConnection(resp)
+		if !healthy && resp.StatusCode == StatusUnauthorized {
+			c.markUnauthenticated()
+		}
+		c.releaseConn(cw, healthy)
+		return nil, fmt.Errorf("failed to begin transaction: %w", resp.Err())
+	}
+
+	return &Tx{
+		client: c,
+		cw:     cw,
+		id:     string(resp.RawData),
+		closed: false,
+	}, nil
+}
+
+func (t *Tx) executeBuiltFrame(ctx context.Context, cmd byte, fn func(fb *frameBuilder) error) (*CommandResponse, error) {
+	fb, err := acquireFrameBuilder(cmd, fn)
+	if err != nil {
+		return nil, err
+	}
+	defer releaseFrameBuilder(fb)
+	return t.executeFrame(ctx, fb.buf.Bytes())
+}
+
+// executeFrame sends a command inside the active transaction.
+//
+// Strict error symmetry with LunaDB server:
+//   - Transport/framing error or server-closing status (StatusBadCommand / Session invalidated):
+//     marks Tx closed, closes the socket (server rolls back on disconnect), and releases the slot once.
+//   - Logical server error (StatusNotFound, StatusError, StatusBadRequest, RBAC StatusUnauthorized):
+//     keeps Tx open and connection alive so the caller can explicitly invoke Rollback().
+func (t *Tx) executeFrame(ctx context.Context, frame []byte) (*CommandResponse, error) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+
+	if t.closed || t.cw == nil {
+		return nil, ErrTxClosed
+	}
+
+	resp, err := t.client.roundTrip(ctx, t.cw, frame)
+	if err != nil {
+		cw := t.cw
+		t.cw = nil
+		t.closed = true
+		t.client.releaseConn(cw, false)
+		return nil, err
+	}
+
+	if serverWillCloseConnection(resp) {
+		if resp.StatusCode == StatusUnauthorized {
+			t.client.markUnauthenticated()
+		}
+		cw := t.cw
+		t.cw = nil
+		t.closed = true
+		t.client.releaseConn(cw, false)
+		return resp, nil
+	}
+
+	return resp, nil
+}
+
+// Commit commits the transaction via the server's 2PC coordinator WAL and returns the connection to the pool.
+func (t *Tx) Commit() (*CommandResponse, error) {
+	return t.CommitContext(context.Background())
+}
+
+// CommitContext commits the transaction respecting ctx and returns the connection to the pool.
+func (t *Tx) CommitContext(ctx context.Context) (*CommandResponse, error) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+
+	if t.closed || t.cw == nil {
+		return nil, ErrTxClosed
+	}
+	cw := t.cw
+	t.cw = nil
+	t.closed = true
+
+	var commitFrame = [1]byte{cmdCommit}
+	resp, rtErr := t.client.roundTrip(ctx, cw, commitFrame[:])
+	if rtErr != nil {
+		t.client.releaseConn(cw, false)
+		return nil, rtErr
+	}
+
+	// Server clears CurrentTransactionID before tm.Commit, so even on logical commit failure
+	// the connection is cleanly outside the transaction unless serverWillCloseConnection is true.
+	healthy := !serverWillCloseConnection(resp)
+	if !healthy && resp.StatusCode == StatusUnauthorized {
+		t.client.markUnauthenticated()
+	}
+	t.client.releaseConn(cw, healthy)
+	return resp, nil
+}
+
+// Rollback aborts the transaction and returns the connection to the pool.
+// Calling Rollback on an already-closed transaction is a safe no-op returning (nil, nil).
+func (t *Tx) Rollback() (*CommandResponse, error) {
+	return t.RollbackContext(context.Background())
+}
+
+// RollbackContext aborts the transaction respecting ctx and returns the connection to the pool.
+func (t *Tx) RollbackContext(ctx context.Context) (*CommandResponse, error) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+
+	if t.closed || t.cw == nil {
+		return nil, nil
+	}
+	cw := t.cw
+	t.cw = nil
+	t.closed = true
+
+	var rollbackFrame = [1]byte{cmdRollback}
+	resp, rtErr := t.client.roundTrip(ctx, cw, rollbackFrame[:])
+	if rtErr != nil {
+		t.client.releaseConn(cw, false)
+		return nil, rtErr
+	}
+
+	healthy := !serverWillCloseConnection(resp)
+	if !healthy && resp.StatusCode == StatusUnauthorized {
+		t.client.markUnauthenticated()
+	}
+	t.client.releaseConn(cw, healthy)
+	return resp, nil
+}
+
+// CollectionItemGet retrieves an item within the transaction observing uncommitted writes (Read-Your-Own-Writes).
+func (t *Tx) CollectionItemGet(collectionName, key string) (*GetResult, error) {
+	return t.CollectionItemGetContext(context.Background(), collectionName, key)
+}
+
+// CollectionItemGetContext retrieves an item within the transaction (Read-Your-Own-Writes) respecting ctx.
+func (t *Tx) CollectionItemGetContext(ctx context.Context, collectionName, key string) (*GetResult, error) {
+	resp, err := t.executeBuiltFrame(ctx, cmdCollectionItemGet, func(fb *frameBuilder) error {
+		if err := fb.writeString(collectionName); err != nil {
+			return err
+		}
+		return fb.writeString(key)
+	})
+	if err != nil {
+		return nil, err
+	}
+	return &GetResult{CommandResponse: resp}, nil
+}
+
+// CollectionItemSet queues an insert inside the transaction.
+func (t *Tx) CollectionItemSet(collectionName, key string, value any) (*CommandResponse, error) {
+	return t.CollectionItemSetContext(context.Background(), collectionName, key, value)
+}
+
+// CollectionItemSetContext queues an insert inside the transaction respecting ctx.
+func (t *Tx) CollectionItemSetContext(ctx context.Context, collectionName, key string, value any) (*CommandResponse, error) {
+	valueBytes, err := bson.Marshal(value)
+	if err != nil {
+		return nil, fmt.Errorf("bson marshal error: %w", err)
+	}
+	return t.executeBuiltFrame(ctx, cmdCollectionItemSet, func(fb *frameBuilder) error {
+		if err := fb.writeString(collectionName); err != nil {
+			return err
+		}
+		if err := fb.writeString(key); err != nil {
+			return err
+		}
+		return fb.writeBytes(valueBytes)
+	})
+}
+
+// CollectionItemSetMany queues a batch insert inside the transaction.
+func (t *Tx) CollectionItemSetMany(collectionName string, items []any) (*CommandResponse, error) {
+	return t.CollectionItemSetManyContext(context.Background(), collectionName, items)
+}
+
+// CollectionItemSetManyContext queues a batch insert inside the transaction respecting ctx.
+func (t *Tx) CollectionItemSetManyContext(ctx context.Context, collectionName string, items []any) (*CommandResponse, error) {
+	itemsBytes, err := bson.Marshal(bson.M{"array": items})
+	if err != nil {
+		return nil, fmt.Errorf("bson marshal error: %w", err)
+	}
+	return t.executeBuiltFrame(ctx, cmdCollectionItemSetMany, func(fb *frameBuilder) error {
+		if err := fb.writeString(collectionName); err != nil {
+			return err
+		}
+		return fb.writeBytes(itemsBytes)
+	})
+}
+
+// CollectionItemUpdate queues a partial document patch inside the transaction.
+func (t *Tx) CollectionItemUpdate(collectionName, key string, patchValue any) (*CommandResponse, error) {
+	return t.CollectionItemUpdateContext(context.Background(), collectionName, key, patchValue)
+}
+
+// CollectionItemUpdateContext queues a partial document patch inside the transaction respecting ctx.
+func (t *Tx) CollectionItemUpdateContext(ctx context.Context, collectionName, key string, patchValue any) (*CommandResponse, error) {
+	patchBytes, err := bson.Marshal(patchValue)
+	if err != nil {
+		return nil, fmt.Errorf("bson marshal error: %w", err)
+	}
+	return t.executeBuiltFrame(ctx, cmdCollectionItemUpdate, func(fb *frameBuilder) error {
+		if err := fb.writeString(collectionName); err != nil {
+			return err
+		}
+		if err := fb.writeString(key); err != nil {
+			return err
+		}
+		return fb.writeBytes(patchBytes)
+	})
+}
+
+// CollectionItemUpdateMany queues multiple partial patches inside the transaction.
+func (t *Tx) CollectionItemUpdateMany(collectionName string, items []any) (*CommandResponse, error) {
+	return t.CollectionItemUpdateManyContext(context.Background(), collectionName, items)
+}
+
+// CollectionItemUpdateManyContext queues multiple partial patches inside the transaction respecting ctx.
+func (t *Tx) CollectionItemUpdateManyContext(ctx context.Context, collectionName string, items []any) (*CommandResponse, error) {
+	itemsBytes, err := bson.Marshal(bson.M{"array": items})
+	if err != nil {
+		return nil, fmt.Errorf("bson marshal error: %w", err)
+	}
+	frame, err := buildFrame(cmdCollectionItemUpdateMany, func(fb *frameBuilder) error {
+		if err := fb.writeString(collectionName); err != nil {
+			return err
+		}
+		return fb.writeBytes(itemsBytes)
+	})
+	if err != nil {
+		return nil, err
+	}
+	return t.executeFrame(ctx, frame)
+}
+
+// CollectionItemDelete queues an item deletion inside the transaction.
+func (t *Tx) CollectionItemDelete(collectionName, key string) (*CommandResponse, error) {
+	return t.CollectionItemDeleteContext(context.Background(), collectionName, key)
+}
+
+// CollectionItemDeleteContext queues an item deletion inside the transaction respecting ctx.
+func (t *Tx) CollectionItemDeleteContext(ctx context.Context, collectionName, key string) (*CommandResponse, error) {
+	frame, err := buildFrame(cmdCollectionItemDelete, func(fb *frameBuilder) error {
+		if err := fb.writeString(collectionName); err != nil {
+			return err
+		}
+		return fb.writeString(key)
+	})
+	if err != nil {
+		return nil, err
+	}
+	return t.executeFrame(ctx, frame)
+}
+
+// CollectionItemDeleteMany queues multiple item deletions inside the transaction.
+func (t *Tx) CollectionItemDeleteMany(collectionName string, keys []string) (*CommandResponse, error) {
+	return t.CollectionItemDeleteManyContext(context.Background(), collectionName, keys)
+}
+
+// CollectionItemDeleteManyContext queues multiple item deletions inside the transaction respecting ctx.
+func (t *Tx) CollectionItemDeleteManyContext(ctx context.Context, collectionName string, keys []string) (*CommandResponse, error) {
+	frame, err := buildFrame(cmdCollectionItemDeleteMany, func(fb *frameBuilder) error {
+		if err := fb.writeString(collectionName); err != nil {
+			return err
+		}
+		return fb.writeKeysSlice(keys)
+	})
+	if err != nil {
+		return nil, err
+	}
+	return t.executeFrame(ctx, frame)
+}
+
+// CollectionUpdateWhere queues conditional updates matching query inside the transaction.
+func (t *Tx) CollectionUpdateWhere(collectionName string, query Query, patch any) (*CommandResponse, error) {
+	return t.CollectionUpdateWhereContext(context.Background(), collectionName, query, patch)
+}
+
+// CollectionUpdateWhereContext queues conditional updates inside the transaction respecting ctx.
+func (t *Tx) CollectionUpdateWhereContext(ctx context.Context, collectionName string, query Query, patch any) (*CommandResponse, error) {
+	queryBytes, err := bson.Marshal(query)
+	if err != nil {
+		return nil, fmt.Errorf("bson marshal query error: %w", err)
+	}
+	patchBytes, err := bson.Marshal(patch)
+	if err != nil {
+		return nil, fmt.Errorf("bson marshal patch error: %w", err)
+	}
+	frame, err := buildFrame(cmdCollectionUpdateWhere, func(fb *frameBuilder) error {
+		if err := fb.writeString(collectionName); err != nil {
+			return err
+		}
+		if err := fb.writeBytes(queryBytes); err != nil {
+			return err
+		}
+		return fb.writeBytes(patchBytes)
+	})
+	if err != nil {
+		return nil, err
+	}
+	return t.executeFrame(ctx, frame)
+}
+
+// CollectionDeleteWhere queues conditional deletions matching query inside the transaction.
+func (t *Tx) CollectionDeleteWhere(collectionName string, query Query) (*CommandResponse, error) {
+	return t.CollectionDeleteWhereContext(context.Background(), collectionName, query)
+}
+
+// CollectionDeleteWhereContext queues conditional deletions inside the transaction respecting ctx.
+func (t *Tx) CollectionDeleteWhereContext(ctx context.Context, collectionName string, query Query) (*CommandResponse, error) {
+	queryBytes, err := bson.Marshal(query)
+	if err != nil {
+		return nil, fmt.Errorf("bson marshal query error: %w", err)
+	}
+	frame, err := buildFrame(cmdCollectionDeleteWhere, func(fb *frameBuilder) error {
+		if err := fb.writeString(collectionName); err != nil {
+			return err
+		}
+		return fb.writeBytes(queryBytes)
+	})
+	if err != nil {
+		return nil, err
+	}
+	return t.executeFrame(ctx, frame)
+}
