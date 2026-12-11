@@ -393,10 +393,10 @@ func TestIntegrationAgainstRealLunaDBServer(t *testing.T) {
 		t.Fatalf("expected ord-post-backup absent after Restore, got found=%v err=%v", postGet.Found(), err)
 	}
 
-	// 6. Protocol v2 features: ServerInfo, IndexCreateEx (UNIQUE + Composite Covering), Schema, Analyze, Keyset Cursor, MVCC RunInTx, Token Auth, Compact
+	// 6. Protocol v2.1 features: ServerInfo (with Term), IndexCreateEx (UNIQUE + Composite Covering), Schema, Analyze, Keyset Cursor, MVCC RunInTx, Token Auth, Compact
 	info := adminClient.ServerInfo()
-	if info == nil || info.ProtocolVersion != 2 || info.ServerVersion != "2.0.0" {
-		t.Fatalf("expected Protocol v2 ServerInfo, got %+v", info)
+	if info == nil || info.ProtocolVersion != 2 || info.ServerVersion != "2.1.0" || info.Term < 1 {
+		t.Fatalf("expected Protocol v2.1 ServerInfo, got %+v", info)
 	}
 
 	if resp, err := adminClient.CollectionCreate("v2_users"); err != nil || !resp.OK() {

@@ -181,12 +181,13 @@ type Query struct {
 	AllowDiskUse bool            `bson:"allow_disk_use,omitempty"`
 }
 
-// ServerInfo describes the server metadata and negotiated capabilities from Protocol v2 CmdHello.
+// ServerInfo describes the server metadata and negotiated capabilities from Protocol v2.1 CmdHello.
 type ServerInfo struct {
 	ProtocolVersion int      `bson:"protocol_version" json:"protocol_version"`
 	ServerVersion   string   `bson:"server_version" json:"server_version"`
 	Role            string   `bson:"role" json:"role"`
 	ClusterID       string   `bson:"cluster_id" json:"cluster_id"`
+	Term            uint64   `bson:"term,omitempty" json:"term,omitempty"`
 	Capabilities    []string `bson:"capabilities" json:"capabilities"`
 }
 
@@ -255,20 +256,24 @@ type AnalyzeResult struct {
 	EstimatedDocCount int64  `bson:"estimated_doc_count" json:"estimated_doc_count"`
 }
 
-// ClientOptions configures connection pooling, TLS hardening, Fast-Auth tokens, and network timeouts for Client.
+// ClientOptions configures connection pooling, TLS hardening, Fast-Auth tokens, Serverless lifecycle, and network timeouts for Client.
 type ClientOptions struct {
 	Host               string
 	Port               int
 	Username           string
 	Password           string
 	Token              string // Optional Fast-Auth HMAC session token (uses CmdAuthToken instead of Username/Password)
-	DisableHello       bool   // Optional opt-out from automatic Protocol v2 CmdHello negotiation
+	Database           string // Optional target database/namespace announced during CmdHello
 	ServerCertPath     string
 	ServerCertPEM      []byte
 	ServerName         string
 	InsecureSkipVerify bool
 	TLSConfig          *tls.Config
 	PoolSize           int
+	MinPoolSize        int           // Connections eagerly opened on Connect (default 1; 0 when LazyConnect is true)
+	LazyConnect        bool          // When true, Connect validates config/TLS without opening sockets until first operation
+	MaxIdleTime        time.Duration // Evicts pooled idle connections unused longer than this duration (default 60s; <0 disables)
+	WakeRetryAttempts  int           // Bounded retries on ERR_ENDPOINT_WAKING during dial/handshake (default 3; <0 disables)
 
 	DialTimeout    time.Duration
 	ReadTimeout    time.Duration
@@ -278,6 +283,6 @@ type ClientOptions struct {
 
 // String returns a redacted representation of ClientOptions without exposing Password or Token.
 func (o ClientOptions) String() string {
-	return fmt.Sprintf("ClientOptions{Host:%q, Port:%d, Username:%q, Password:<redacted>, TokenPresent:%v, PoolSize:%d, InsecureSkipVerify:%v}",
-		o.Host, o.Port, o.Username, o.Token != "", o.PoolSize, o.InsecureSkipVerify)
+	return fmt.Sprintf("ClientOptions{Host:%q, Port:%d, Database:%q, Username:%q, Password:<redacted>, TokenPresent:%v, PoolSize:%d, LazyConnect:%v, InsecureSkipVerify:%v}",
+		o.Host, o.Port, o.Database, o.Username, o.Token != "", o.PoolSize, o.LazyConnect, o.InsecureSkipVerify)
 }

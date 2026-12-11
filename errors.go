@@ -34,9 +34,16 @@ var (
 	ErrDiskFull          = errors.New("lunadb: server free disk space below safety watermark")
 	ErrKeyExists         = errors.New("lunadb: key already exists")
 	ErrReadOnlyTx        = errors.New("lunadb: cannot write inside a read-only transaction")
+
+	// Protocol v2.1 Open Core & Serverless sentinel errors (matchable via errors.Is).
+	ErrQuotaExceeded   = errors.New("lunadb: tenant resource quota exceeded")
+	ErrRateLimited     = errors.New("lunadb: tenant operation rate limit exceeded")
+	ErrTenantSuspended = errors.New("lunadb: tenant instance is suspended")
+	ErrEndpointWaking  = errors.New("lunadb: database endpoint is waking up")
+	ErrFencedPrimary   = errors.New("lunadb: primary lease expired or fenced")
 )
 
-// Protocol v2 structured error code strings returned by LunaDB v2.0+.
+// Protocol v2 / v2.1 structured error code strings returned by LunaDB v2.0+.
 const (
 	ErrCodeMVCCConflict      = "ERR_MVCC_CONFLICT"
 	ErrCodeUniqueViolation   = "ERR_UNIQUE_VIOLATION"
@@ -48,6 +55,11 @@ const (
 	ErrCodeKeyExists         = "ERR_KEY_EXISTS"
 	ErrCodeReadOnlyTx        = "ERR_READ_ONLY_TX"
 	ErrCodeAuthInvalid       = "ERR_AUTH_INVALID"
+	ErrCodeQuotaExceeded     = "ERR_QUOTA_EXCEEDED"
+	ErrCodeRateLimited       = "ERR_RATE_LIMITED"
+	ErrCodeTenantSuspended   = "ERR_TENANT_SUSPENDED"
+	ErrCodeEndpointWaking    = "ERR_ENDPOINT_WAKING"
+	ErrCodeFencedPrimary     = "ERR_FENCED_PRIMARY"
 )
 
 // ServerError represents a non-OK logical status returned by the LunaDB server,
@@ -97,8 +109,18 @@ func (e *ServerError) Unwrap() error {
 		return ErrReadOnlyTx
 	case ErrCodeAuthInvalid:
 		return ErrAuthFailed
+	case ErrCodeQuotaExceeded:
+		return ErrQuotaExceeded
+	case ErrCodeRateLimited:
+		return ErrRateLimited
+	case ErrCodeTenantSuspended:
+		return ErrTenantSuspended
+	case ErrCodeEndpointWaking:
+		return ErrEndpointWaking
+	case ErrCodeFencedPrimary:
+		return ErrFencedPrimary
 	}
-	// Fallback matching for legacy/plain text messages
+	// Fallback matching for plain text messages
 	msg := strings.ToLower(e.Message)
 	switch {
 	case strings.Contains(msg, "mvcc write-write conflict"):
@@ -109,8 +131,27 @@ func (e *ServerError) Unwrap() error {
 		return ErrSchemaViolation
 	case strings.Contains(msg, "read-only replica"):
 		return ErrReadOnlyReplica
+	case strings.Contains(msg, "quota exceeded"):
+		return ErrQuotaExceeded
+	case strings.Contains(msg, "rate limit exceeded"):
+		return ErrRateLimited
+	case strings.Contains(msg, "suspended"):
+		return ErrTenantSuspended
+	case strings.Contains(msg, "waking"):
+		return ErrEndpointWaking
+	case strings.Contains(msg, "lease expired or fenced"):
+		return ErrFencedPrimary
 	case strings.Contains(msg, "already exists"):
 		return ErrKeyExists
 	}
 	return nil
 }
+
+// Helper predicates on *ServerError for ergonomic v2.1 error inspection.
+func (e *ServerError) IsQuotaExceeded() bool   { return e != nil && e.Code == ErrCodeQuotaExceeded }
+func (e *ServerError) IsRateLimited() bool     { return e != nil && e.Code == ErrCodeRateLimited }
+func (e *ServerError) IsTenantSuspended() bool { return e != nil && e.Code == ErrCodeTenantSuspended }
+func (e *ServerError) IsEndpointWaking() bool  { return e != nil && e.Code == ErrCodeEndpointWaking }
+func (e *ServerError) IsFencedPrimary() bool   { return e != nil && e.Code == ErrCodeFencedPrimary }
+func (e *ServerError) IsMVCCConflict() bool    { return e != nil && e.Code == ErrCodeMVCCConflict }
+func (e *ServerError) IsUniqueViolation() bool { return e != nil && e.Code == ErrCodeUniqueViolation }

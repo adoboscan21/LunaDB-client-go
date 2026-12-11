@@ -15,6 +15,7 @@ import (
 	"io"
 	"math/big"
 	"net"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -69,7 +70,28 @@ type mockWireServer struct {
 	port     int
 	wg       sync.WaitGroup
 	handler  func(conn net.Conn, cmd byte) (keepOpen bool)
+	rawHello bool
 	cmdCount atomic.Int64
+}
+
+func handleMockHello(conn net.Conn) bool {
+	if _, err := mockReadBytes(conn); err != nil {
+		return false
+	}
+	infoBytes, _ := bson.Marshal(bson.M{
+		"protocol_version": 2,
+		"server_version":   "2.1.0",
+		"role":             "primary",
+		"cluster_id":       "mock-cluster",
+		"term":             uint64(1),
+		"capabilities": []string{
+			"structured_errors", "index_v2", "schema", "tx_options",
+			"auth_token", "cursor", "analyze", "compact",
+			"quota_errors", "timelines",
+		},
+	})
+	_ = mockWriteResp(conn, StatusOK, "OK: LunaDB v2.1.0 ready", infoBytes)
+	return true
 }
 
 func startMockTLSServer(t *testing.T, bindAddr string, fn func(conn net.Conn, cmd byte) bool) *mockWireServer {
@@ -110,6 +132,12 @@ func startMockTLSServer(t *testing.T, bindAddr string, fn func(conn net.Conn, cm
 						return
 					}
 					srv.cmdCount.Add(1)
+					if cmdByte[0] == cmdHello && !srv.rawHello {
+						if !handleMockHello(c) {
+							return
+						}
+						continue
+					}
 					if !srv.handler(c, cmdByte[0]) {
 						return
 					}
@@ -824,6 +852,10 @@ func TestRoundTripCancelBeforeSetReadDeadline(t *testing.T) {
 					return
 				}
 				switch cmd[0] {
+				case cmdHello:
+					if !handleMockHello(serverEnd) {
+						return
+					}
 				case cmdAuthenticate:
 					if !handleMockAuth(serverEnd, "admin", "adminpass") {
 						return
@@ -861,10 +893,10 @@ func TestRoundTripCancelBeforeSetReadDeadline(t *testing.T) {
 			if err != nil {
 				return
 			}
-			// Write #1 is AUTH; Write #2 is CollectionList.
+			// Write #1 is HELLO; Write #2 is AUTH; Write #3 is CollectionList.
 			// Cancel ctx right after writeFull finishes, before SetReadDeadline runs,
 			// and wait until AfterFunc has executed SetDeadline(time.Unix(1, 0)).
-			if writeNum.Add(1) == 2 {
+			if writeNum.Add(1) == 3 {
 				cancel()
 				<-deadlineHit
 			}
@@ -936,6 +968,10 @@ func TestRoundTripCancelJustBeforeDeferDoesNotPoisonNextRequest(t *testing.T) {
 					return
 				}
 				switch cmd[0] {
+				case cmdHello:
+					if !handleMockHello(serverEnd) {
+						return
+					}
 				case cmdAuthenticate:
 					if !handleMockAuth(serverEnd, "admin", "adminpass") {
 						return
@@ -964,8 +1000,8 @@ func TestRoundTripCancelJustBeforeDeferDoesNotPoisonNextRequest(t *testing.T) {
 		}
 		hc.onRead = func(p []byte, _ int, _ error) (int, error) {
 			n, err := hc.Conn.Read(p)
-			// Read #1 is AUTH response; Read #2 is the complete response for call #1.
-			if err == nil && readNum.Add(1) == 2 {
+			// Read #1 is HELLO response; Read #2 is AUTH response; Read #3 is the complete response for call #1.
+			if err == nil && readNum.Add(1) == 3 {
 				cancel1()
 				// Ensure AfterFunc actually triggers before roundTrip's defer runs stopCancel().
 				<-afterHit
@@ -1114,6 +1150,10 @@ func TestRoundTripCtxDeadlineRaceReturnsContextDeadlineExceeded(t *testing.T) {
 					return
 				}
 				switch cmd[0] {
+				case cmdHello:
+					if !handleMockHello(serverEnd) {
+						return
+					}
 				case cmdAuthenticate:
 					if !handleMockAuth(serverEnd, "admin", "adminpass") {
 						return
@@ -1138,8 +1178,8 @@ func TestRoundTripCtxDeadlineRaceReturnsContextDeadlineExceeded(t *testing.T) {
 		var readNum atomic.Int32
 		hc := &hookConn{Conn: clientEnd}
 		hc.onRead = func(p []byte, _ int, _ error) (int, error) {
-			if readNum.Add(1) == 1 {
-				return hc.Conn.Read(p) // AUTH response
+			if readNum.Add(1) <= 2 {
+				return hc.Conn.Read(p) // HELLO + AUTH responses
 			}
 			// Simulate netpoller deadline firing before ctx.Err() is updated.
 			return 0, &net.OpError{Op: "read", Net: "tcp", Err: os.ErrDeadlineExceeded}
@@ -1170,5 +1210,286 @@ func TestRoundTripCtxDeadlineRaceReturnsContextDeadlineExceeded(t *testing.T) {
 	}
 	if got := dialCount.Load(); got != 2 {
 		t.Fatalf("expected socket discard + redial (dialCount=2), got %d", got)
+	}
+}
+
+func TestParseURIAndCredentialRedaction(t *testing.T) {
+	uri := "lunadb://alice:S3cr3t%21Pass@ep-abc123.us-east-1.lunadb.cloud:15876/analytics?poolSize=12&minPoolSize=2&maxIdleTime=45s&lazy=true&dialTimeout=4s&requestTimeout=15s&acquireTimeout=3s&servername=ep-abc123.lunadb.cloud&ca=/tmp/ca.pem&insecureSkipVerify=true"
+	opts, err := ParseURI(uri)
+	if err != nil {
+		t.Fatalf("ParseURI failed: %v", err)
+	}
+	if opts.Host != "ep-abc123.us-east-1.lunadb.cloud" || opts.Port != 15876 {
+		t.Fatalf("unexpected host/port: %s:%d", opts.Host, opts.Port)
+	}
+	if opts.Username != "alice" || opts.Password != "S3cr3t!Pass" || opts.Database != "analytics" {
+		t.Fatalf("unexpected user/db: user=%q pass=%q db=%q", opts.Username, opts.Password, opts.Database)
+	}
+	if opts.PoolSize != 12 || opts.MinPoolSize != 2 || !opts.LazyConnect || opts.MaxIdleTime != 45*time.Second {
+		t.Fatalf("unexpected pool/serverless options: %+v", opts)
+	}
+	if opts.DialTimeout != 4*time.Second || opts.ReadTimeout != 15*time.Second || opts.WriteTimeout != 15*time.Second || opts.AcquireTimeout != 3*time.Second {
+		t.Fatalf("unexpected timeouts: %+v", opts)
+	}
+	if opts.ServerName != "ep-abc123.lunadb.cloud" || opts.ServerCertPath != "/tmp/ca.pem" || !opts.InsecureSkipVerify {
+		t.Fatalf("unexpected TLS options: %+v", opts)
+	}
+	if strings.Contains(opts.String(), "S3cr3t!Pass") {
+		t.Fatalf("ClientOptions.String() leaked password: %s", opts.String())
+	}
+
+	// IPv6 + default port + lunadbs:// + token
+	opts6, err := ParseURI("lunadbs://[::1]/tenant_1?token=v2.supersecret.hmac&maxIdleTimeMs=5000")
+	if err != nil {
+		t.Fatalf("ParseURI IPv6 failed: %v", err)
+	}
+	if opts6.Host != "::1" || opts6.Port != DefaultPort || opts6.Token != "v2.supersecret.hmac" || opts6.MaxIdleTime != 5*time.Second {
+		t.Fatalf("unexpected IPv6 parsed options: %+v", opts6)
+	}
+
+	// Invalid scheme / malformed URIs MUST redact passwords and tokens!
+	badInputs := []string{
+		"http://admin:TopSecretPass123@127.0.0.1:5876",
+		"lunadb://admin:TopSecretPass123@:5876?token=TopSecretTok999",
+		"lunadb://admin:TopSecretPass123@127.0.0.1:99999?token=TopSecretTok999",
+	}
+	for _, raw := range badInputs {
+		_, pErr := ParseURI(raw)
+		if pErr == nil {
+			t.Fatalf("expected ParseURI error for %q", raw)
+		}
+		errMsg := pErr.Error()
+		if strings.Contains(errMsg, "TopSecretPass123") || strings.Contains(errMsg, "TopSecretTok999") {
+			t.Fatalf("SECURITY LEAK: ParseURI error leaked credentials: %s", errMsg)
+		}
+	}
+}
+
+func TestLazyConnectMaxIdleTimeAndDeadSocketReadRecovery(t *testing.T) {
+	var connections atomic.Int32
+	var dropNextReadOnConn1 atomic.Bool
+	var setHits atomic.Int32
+
+	srv := startMockTLSServer(t, "127.0.0.1:0", func(conn net.Conn, cmd byte) bool {
+		connIdx := connections.Load()
+		switch cmd {
+		case cmdAuthenticate:
+			connections.Add(1)
+			return handleMockAuth(conn, "admin", "adminpass")
+		case cmdCollectionItemGet:
+			_, _ = mockReadString(conn)
+			key, _ := mockReadString(conn)
+			if dropNextReadOnConn1.CompareAndSwap(true, false) {
+				// Simulate stale NAT/Scale-to-Zero idle socket dropping right as read hits it!
+				return false
+			}
+			doc, _ := bson.Marshal(bson.M{"_id": key, "conn": connIdx})
+			_ = mockWriteResp(conn, StatusOK, "OK", doc)
+			return true
+		case cmdCollectionItemSet:
+			_, _ = mockReadString(conn)
+			_, _ = mockReadString(conn)
+			_, _ = mockReadBytes(conn)
+			setHits.Add(1)
+			// Simulate abrupt socket drop during mutation -> MUST NOT auto-retry!
+			return false
+		default:
+			return false
+		}
+	})
+
+	c := NewClient(ClientOptions{
+		Host:          srv.host,
+		Port:          srv.port,
+		Database:      "app_db",
+		Username:      "admin",
+		Password:      "adminpass",
+		ServerCertPEM: srv.certPEM,
+		PoolSize:      2,
+		LazyConnect:   true,
+		MaxIdleTime:   60 * time.Millisecond,
+	})
+	if err := c.Connect(); err != nil {
+		t.Fatalf("Lazy Connect failed: %v", err)
+	}
+	defer c.Close()
+
+	// 1. LazyConnect opens 0 sockets eagerly.
+	if got := connections.Load(); got != 0 {
+		t.Fatalf("expected 0 eager connections with LazyConnect, got %d", got)
+	}
+
+	// 2. First Get dials on demand and negotiates v2.1 ServerInfo (including Term).
+	res1, err := c.CollectionItemGet("items", "k1")
+	if err != nil || !res1.Found() {
+		t.Fatalf("first Get failed: res=%v err=%v", res1, err)
+	}
+	if got := connections.Load(); got != 1 {
+		t.Fatalf("expected 1 connection after first Get, got %d", got)
+	}
+	if info := c.ServerInfo(); info == nil || info.ServerVersion != "2.1.0" || info.Term != 1 {
+		t.Fatalf("unexpected ServerInfo: %+v", info)
+	}
+
+	// 3. Dead reused idle socket on idempotent Get heals transparently in one caller invocation!
+	dropNextReadOnConn1.Store(true)
+	res2, err := c.CollectionItemGet("items", "k2")
+	if err != nil || !res2.Found() {
+		t.Fatalf("expected transparent dead-socket recovery on Get, got res=%v err=%v", res2, err)
+	}
+	if got := connections.Load(); got != 2 {
+		t.Fatalf("expected redial on dead idle read socket (connections=2), got %d", got)
+	}
+
+	// 4. Wait past MaxIdleTime (60ms) -> next Get must evict expired idle socket and dial #3!
+	time.Sleep(85 * time.Millisecond)
+	res3, err := c.CollectionItemGet("items", "k3")
+	if err != nil || !res3.Found() {
+		t.Fatalf("Get after MaxIdleTime failed: res=%v err=%v", res3, err)
+	}
+	if got := connections.Load(); got != 3 {
+		t.Fatalf("expected expired idle socket eviction + fresh dial (connections=3), got %d", got)
+	}
+
+	// 5. Reused idle socket failing on non-idempotent Set MUST NOT retry!
+	if _, err := c.CollectionItemSet("items", "mut1", bson.M{"v": 1}); err == nil {
+		t.Fatalf("expected error on dropped Set")
+	}
+	if got := setHits.Load(); got != 1 {
+		t.Fatalf("UNSAFE MUTATION RETRY: expected 1 Set hit, got %d", got)
+	}
+}
+
+func TestEndpointWakingRetryAndV21StructuredErrors(t *testing.T) {
+	var helloAttempts atomic.Int32
+
+	tlsCert, certPEM := generateTestCert(t)
+	ln, err := tls.Listen("tcp", "127.0.0.1:0", &tls.Config{
+		Certificates: []tls.Certificate{tlsCert},
+		MinVersion:   tls.VersionTLS12,
+	})
+	if err != nil {
+		t.Fatalf("tls.Listen: %v", err)
+	}
+	host, portStr, _ := net.SplitHostPort(ln.Addr().String())
+	port, _ := strconv.Atoi(portStr)
+
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			wg.Add(1)
+			go func(c net.Conn) {
+				defer wg.Done()
+				defer c.Close()
+				for {
+					var cmd [1]byte
+					if _, err := io.ReadFull(c, cmd[:]); err != nil {
+						return
+					}
+					switch cmd[0] {
+					case cmdHello:
+						_, _ = mockReadBytes(c)
+						if helloAttempts.Add(1) <= 2 {
+							errDoc, _ := bson.Marshal(bson.M{
+								"code":      ErrCodeEndpointWaking,
+								"message":   "endpoint waking from scale-to-zero",
+								"retryable": true,
+							})
+							_ = mockWriteResp(c, StatusError, "ERROR: waking", errDoc)
+							return
+						}
+						infoBytes, _ := bson.Marshal(bson.M{
+							"protocol_version": 2,
+							"server_version":   "2.1.0",
+							"role":             "primary",
+							"cluster_id":       "woke-cluster",
+							"term":             uint64(3),
+						})
+						_ = mockWriteResp(c, StatusOK, "OK", infoBytes)
+					case cmdAuthenticate:
+						if !handleMockAuth(c, "admin", "adminpass") {
+							return
+						}
+					case cmdCollectionCreate:
+						col, _ := mockReadString(c)
+						code := ErrCodeQuotaExceeded
+						switch col {
+						case "rate":
+							code = ErrCodeRateLimited
+						case "susp":
+							code = ErrCodeTenantSuspended
+						case "fenced":
+							code = ErrCodeFencedPrimary
+						}
+						errDoc, _ := bson.Marshal(bson.M{
+							"code":      code,
+							"message":   "simulated " + code,
+							"retryable": code == ErrCodeRateLimited || code == ErrCodeFencedPrimary,
+						})
+						_ = mockWriteResp(c, StatusError, "ERROR: "+code, errDoc)
+					default:
+						return
+					}
+				}
+			}(conn)
+		}
+	}()
+	defer func() {
+		_ = ln.Close()
+		wg.Wait()
+	}()
+
+	certFile := filepath.Join(t.TempDir(), "ca.pem")
+	_ = os.WriteFile(certFile, certPEM, 0600)
+
+	uri := "lunadb://admin:adminpass@" + net.JoinHostPort(host, strconv.Itoa(port)) + "/prod?ca=" + url.QueryEscape(certFile) + "&wakeRetryAttempts=3"
+	client, err := NewClientFromURI(uri)
+	if err != nil {
+		t.Fatalf("NewClientFromURI failed: %v", err)
+	}
+	if err := client.Connect(); err != nil {
+		t.Fatalf("Connect should succeed after waking retries, got: %v", err)
+	}
+	defer client.Close()
+
+	if got := helloAttempts.Load(); got != 3 {
+		t.Fatalf("expected 3 hello attempts (2 waking + 1 ready), got %d", got)
+	}
+	if client.Database() != "prod" {
+		t.Fatalf("expected Database()='prod', got %q", client.Database())
+	}
+	if info := client.ServerInfo(); info == nil || info.Term != 3 {
+		t.Fatalf("expected ServerInfo.Term == 3, got %+v", info)
+	}
+
+	cases := []struct {
+		col      string
+		sentinel error
+		check    func(*ServerError) bool
+	}{
+		{"quota", ErrQuotaExceeded, (*ServerError).IsQuotaExceeded},
+		{"rate", ErrRateLimited, (*ServerError).IsRateLimited},
+		{"susp", ErrTenantSuspended, (*ServerError).IsTenantSuspended},
+		{"fenced", ErrFencedPrimary, (*ServerError).IsFencedPrimary},
+	}
+	for _, tc := range cases {
+		resp, err := client.CollectionCreate(tc.col)
+		if err != nil {
+			t.Fatalf("unexpected transport error for %s: %v", tc.col, err)
+		}
+		sErr := resp.Err()
+		if !errors.Is(sErr, tc.sentinel) {
+			t.Fatalf("expected errors.Is(%v) for %s, got %v", tc.sentinel, tc.col, sErr)
+		}
+		var typed *ServerError
+		if !errors.As(sErr, &typed) || !tc.check(typed) {
+			t.Fatalf("expected *ServerError predicate true for %s, got %+v", tc.col, typed)
+		}
 	}
 }

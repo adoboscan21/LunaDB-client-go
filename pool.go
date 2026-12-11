@@ -7,7 +7,6 @@ import (
 	"crypto/x509"
 	"errors"
 	"fmt"
-	"io"
 	"net"
 	"os"
 	"strconv"
@@ -19,18 +18,21 @@ import (
 )
 
 const (
-	defaultPoolSize       = 5
-	defaultDialTimeout    = 10 * time.Second
-	defaultReadTimeout    = 30 * time.Second
-	defaultWriteTimeout   = 30 * time.Second
-	defaultAcquireTimeout = 10 * time.Second
-	connReadBufSize       = 16 * 1024
+	defaultPoolSize          = 5
+	defaultDialTimeout       = 10 * time.Second
+	defaultReadTimeout       = 30 * time.Second
+	defaultWriteTimeout      = 30 * time.Second
+	defaultAcquireTimeout    = 10 * time.Second
+	defaultMaxIdleTime       = 60 * time.Second
+	defaultWakeRetryAttempts = 3
+	connReadBufSize          = 16 * 1024
 )
 
 type connWrapper struct {
 	conn              net.Conn
 	reader            *bufio.Reader
 	authenticatedUser string
+	lastUsedNano      atomic.Int64
 	closed            atomic.Bool
 }
 
@@ -57,10 +59,10 @@ type poolWaiter struct {
 type Client struct {
 	host           string
 	port           int
+	database       string
 	username       string
 	password       string
 	token          string
-	disableHello   bool
 	serverCertPath string
 	serverCertPEM  []byte
 	serverName     string
@@ -68,6 +70,10 @@ type Client struct {
 	baseTLSConfig  *tls.Config
 
 	poolSize       int
+	minPoolSize    int
+	lazyConnect    bool
+	maxIdleTime    time.Duration
+	wakeRetries    int
 	dialTimeout    time.Duration
 	readTimeout    time.Duration
 	writeTimeout   time.Duration
@@ -83,14 +89,12 @@ type Client struct {
 	idle          []*connWrapper
 	inUse         map[*connWrapper]struct{}
 	activeSlots   int
-	waiters          []*poolWaiter
-	authenticated    atomic.Bool
-	serverV1Fallback atomic.Bool
-	serverInfo       *ServerInfo
+	waiters       []*poolWaiter
+	authenticated atomic.Bool
+	serverInfo    *ServerInfo
 
 	// testDialHook allows unit tests to inject custom transports (e.g. net.Pipe) cleanly.
 	testDialHook func(ctx context.Context) (net.Conn, error)
-	forceHello   bool
 }
 
 // NewClient creates a new Client configured with ClientOptions.
@@ -100,6 +104,30 @@ func NewClient(opts ClientOptions) *Client {
 	if poolSize <= 0 {
 		poolSize = defaultPoolSize
 	}
+	minPoolSize := 1
+	if opts.LazyConnect {
+		minPoolSize = 0
+	} else if opts.MinPoolSize > 0 {
+		minPoolSize = opts.MinPoolSize
+		if minPoolSize > poolSize {
+			minPoolSize = poolSize
+		}
+	}
+
+	maxIdleTime := opts.MaxIdleTime
+	if maxIdleTime == 0 {
+		maxIdleTime = defaultMaxIdleTime
+	} else if maxIdleTime < 0 {
+		maxIdleTime = 0
+	}
+
+	wakeRetries := opts.WakeRetryAttempts
+	if wakeRetries == 0 {
+		wakeRetries = defaultWakeRetryAttempts
+	} else if wakeRetries < 0 {
+		wakeRetries = 0
+	}
+
 	dialTimeout := opts.DialTimeout
 	if dialTimeout <= 0 {
 		dialTimeout = defaultDialTimeout
@@ -130,16 +158,20 @@ func NewClient(opts ClientOptions) *Client {
 	return &Client{
 		host:           opts.Host,
 		port:           opts.Port,
+		database:       opts.Database,
 		username:       opts.Username,
 		password:       opts.Password,
 		token:          opts.Token,
-		disableHello:   opts.DisableHello,
 		serverCertPath: opts.ServerCertPath,
 		serverCertPEM:  certPEMCopy,
 		serverName:     opts.ServerName,
 		insecure:       opts.InsecureSkipVerify,
 		baseTLSConfig:  baseTLS,
 		poolSize:       poolSize,
+		minPoolSize:    minPoolSize,
+		lazyConnect:    opts.LazyConnect,
+		maxIdleTime:    maxIdleTime,
+		wakeRetries:    wakeRetries,
 		dialTimeout:    dialTimeout,
 		readTimeout:    readTimeout,
 		writeTimeout:   writeTimeout,
@@ -151,10 +183,15 @@ func NewClient(opts ClientOptions) *Client {
 	}
 }
 
+// Database returns the target database/namespace configured on the Client (empty string if default).
+func (c *Client) Database() string {
+	return c.database
+}
+
 // String returns a redacted description of the Client without exposing credentials.
 func (c *Client) String() string {
-	return fmt.Sprintf("Client{Host:%q, Port:%d, Username:%q, PoolSize:%d, Authenticated:%v}",
-		c.host, c.port, c.username, c.poolSize, c.IsAuthenticated())
+	return fmt.Sprintf("Client{Host:%q, Port:%d, Database:%q, Username:%q, PoolSize:%d, Authenticated:%v}",
+		c.host, c.port, c.database, c.username, c.poolSize, c.IsAuthenticated())
 }
 
 // IsAuthenticated reports whether the client has an active authenticated session.
@@ -277,13 +314,19 @@ func (c *Client) ConnectContext(ctx context.Context) error {
 		return nil
 	}
 	c.tlsConfig = tlsCfg
+	if c.lazyConnect || c.minPoolSize == 0 {
+		c.connected = true
+		c.mu.Unlock()
+		return nil
+	}
+	initialConns := c.minPoolSize
 	c.mu.Unlock()
 
-	dialed := make([]*connWrapper, c.poolSize)
-	errs := make([]error, c.poolSize)
+	dialed := make([]*connWrapper, initialConns)
+	errs := make([]error, initialConns)
 
 	var wg sync.WaitGroup
-	for i := 0; i < c.poolSize; i++ {
+	for i := 0; i < initialConns; i++ {
 		wg.Add(1)
 		go func(idx int) {
 			defer wg.Done()
@@ -389,6 +432,44 @@ func (c *Client) Close() error {
 }
 
 func (c *Client) dialAndAuth(ctx context.Context) (*connWrapper, error) {
+	maxRetries := c.wakeRetries
+	var lastErr error
+	for attempt := 0; attempt <= maxRetries; attempt++ {
+		cw, err := c.dialAndAuthOnce(ctx)
+		if err == nil {
+			return cw, nil
+		}
+		lastErr = err
+		if !errors.Is(err, ErrEndpointWaking) || attempt == maxRetries {
+			return nil, err
+		}
+		if err := c.sleepWakeRetry(ctx, attempt); err != nil {
+			return nil, err
+		}
+	}
+	return nil, lastErr
+}
+
+func (c *Client) sleepWakeRetry(ctx context.Context, attempt int) error {
+	base := 100 * time.Millisecond
+	delay := base << min(attempt, 4)
+	timer := time.NewTimer(delay)
+	defer timer.Stop()
+	var baseDone <-chan struct{}
+	if c.baseCtx != nil {
+		baseDone = c.baseCtx.Done()
+	}
+	select {
+	case <-timer.C:
+		return nil
+	case <-baseDone:
+		return ErrClientClosed
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (c *Client) dialAndAuthOnce(ctx context.Context) (*connWrapper, error) {
 	c.mu.Lock()
 	if c.isClosed {
 		c.mu.Unlock()
@@ -398,8 +479,8 @@ func (c *Client) dialAndAuth(ctx context.Context) (*connWrapper, error) {
 	user := c.username
 	pass := c.password
 	tok := c.token
+	db := c.database
 	dialHook := c.testDialHook
-	doHello := (!c.disableHello && !c.serverV1Fallback.Load()) && (dialHook == nil || c.forceHello)
 	c.mu.Unlock()
 
 	var dialCtx context.Context
@@ -456,18 +537,12 @@ func (c *Client) dialAndAuth(ctx context.Context) (*connWrapper, error) {
 		reader: bufio.NewReaderSize(rawConn, connReadBufSize),
 	}
 
-	if doHello {
-		if v1Fallback, hErr := c.performHello(dialCtx, cw); hErr != nil {
-			_ = cw.closeConn()
-			if v1Fallback {
-				c.serverV1Fallback.Store(true)
-				return c.dialAndAuth(ctx)
-			}
-			if c.baseCtx != nil && c.baseCtx.Err() != nil {
-				return nil, ErrClientClosed
-			}
-			return nil, hErr
+	if hErr := c.performHello(dialCtx, cw, db); hErr != nil {
+		_ = cw.closeConn()
+		if c.baseCtx != nil && c.baseCtx.Err() != nil {
+			return nil, ErrClientClosed
 		}
+		return nil, hErr
 	}
 
 	if tok != "" {
@@ -478,6 +553,8 @@ func (c *Client) dialAndAuth(ctx context.Context) (*connWrapper, error) {
 			}
 			return nil, err
 		}
+		cw.lastUsedNano.Store(time.Now().UnixNano())
+		c.authenticated.Store(true)
 		return cw, nil
 	}
 
@@ -488,42 +565,43 @@ func (c *Client) dialAndAuth(ctx context.Context) (*connWrapper, error) {
 		}
 		return nil, err
 	}
+	cw.lastUsedNano.Store(time.Now().UnixNano())
+	c.authenticated.Store(true)
 	return cw, nil
 }
 
-func (c *Client) performHello(ctx context.Context, cw *connWrapper) (v1Fallback bool, err error) {
-	helloBytes, err := bson.Marshal(bson.M{
+func (c *Client) performHello(ctx context.Context, cw *connWrapper, database string) error {
+	helloDoc := bson.M{
 		"protocol_version": 2,
 		"client_name":      "LunaDB-client-go",
-		"client_version":   "2.0.0",
+		"client_version":   "2.1.0",
 		"capabilities": []string{
 			"structured_errors", "index_v2", "schema", "tx_options",
 			"auth_token", "cursor", "analyze", "compact",
+			"quota_errors", "timelines",
 		},
-	})
+	}
+	if database != "" {
+		helloDoc["database"] = database
+	}
+	helloBytes, err := bson.Marshal(helloDoc)
 	if err != nil {
-		return false, err
+		return err
 	}
 	fb, err := acquireFrameBuilder(cmdHello, func(fb *frameBuilder) error {
 		return fb.writeBytes(helloBytes)
 	})
 	if err != nil {
-		return false, err
+		return err
 	}
 	defer releaseFrameBuilder(fb)
 
 	resp, err := c.roundTrip(ctx, cw, fb.buf.Bytes())
 	if err != nil {
-		if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
-			return true, fmt.Errorf("hello closed by legacy server: %w", err)
-		}
-		return false, fmt.Errorf("hello exchange failed: %w", err)
-	}
-	if resp.StatusCode == StatusBadCommand {
-		return true, fmt.Errorf("server does not support Protocol v2 HELLO")
+		return fmt.Errorf("hello exchange failed: %w", err)
 	}
 	if !resp.OK() {
-		return false, fmt.Errorf("hello rejected: %w", resp.Err())
+		return fmt.Errorf("hello rejected: %w", resp.Err())
 	}
 	if len(resp.RawData) > 0 {
 		var info ServerInfo
@@ -533,7 +611,7 @@ func (c *Client) performHello(ctx context.Context, cw *connWrapper) (v1Fallback 
 			c.mu.Unlock()
 		}
 	}
-	return false, nil
+	return nil
 }
 
 func (c *Client) performTokenAuthentication(ctx context.Context, cw *connWrapper, token string) error {
@@ -579,33 +657,56 @@ func (c *Client) performAuthentication(ctx context.Context, cw *connWrapper, use
 	return fmt.Errorf("%w: %w", ErrAuthFailed, resp.Err())
 }
 
-// acquireConn borrows a healthy connection from the pool, auto-healing degraded slots
-// and respecting context cancellation and AcquireTimeout.
+// acquireConn borrows a healthy connection from the pool, evicting expired idle sockets,
+// auto-healing degraded slots, and respecting context cancellation and AcquireTimeout.
 func (c *Client) acquireConn(ctx context.Context) (*connWrapper, error) {
+	cw, _, err := c.acquireConnWithState(ctx)
+	return cw, err
+}
+
+func (c *Client) acquireConnWithState(ctx context.Context) (*connWrapper, bool, error) {
 	if err := ctx.Err(); err != nil {
-		return nil, err
+		return nil, false, err
 	}
+
+	nowNano := time.Now().UnixNano()
+	var expiredConns []net.Conn
+	defer func() {
+		for _, conn := range expiredConns {
+			_ = conn.Close()
+		}
+	}()
 
 	c.mu.Lock()
 	if c.isClosed {
 		c.mu.Unlock()
-		return nil, ErrClientClosed
+		return nil, false, ErrClientClosed
 	}
 	if !c.connected {
 		c.mu.Unlock()
-		return nil, ErrClientNotConnected
+		return nil, false, ErrClientNotConnected
 	}
 
-	// LIFO reuse keeps hot connections active and surfaces stale sockets early.
+	// LIFO reuse keeps hot connections active while evicting sockets exceeding MaxIdleTime.
 	for len(c.idle) > 0 {
 		last := len(c.idle) - 1
 		cw := c.idle[last]
 		c.idle[last] = nil
 		c.idle = c.idle[:last]
 		if cw != nil && !cw.closed.Load() && cw.conn != nil {
+			if c.maxIdleTime > 0 {
+				lastUsed := cw.lastUsedNano.Load()
+				if lastUsed > 0 && time.Duration(nowNano-lastUsed) > c.maxIdleTime {
+					expiredConns = append(expiredConns, cw.conn)
+					cw.closed.Store(true)
+					cw.conn = nil
+					c.activeSlots--
+					continue
+				}
+			}
 			c.inUse[cw] = struct{}{}
 			c.mu.Unlock()
-			return cw, nil
+			return cw, true, nil
 		}
 		c.activeSlots--
 	}
@@ -613,7 +714,8 @@ func (c *Client) acquireConn(ctx context.Context) (*connWrapper, error) {
 	if c.activeSlots < c.poolSize {
 		c.activeSlots++
 		c.mu.Unlock()
-		return c.dialSlot(ctx)
+		cw, err := c.dialSlot(ctx)
+		return cw, false, err
 	}
 
 	w := &poolWaiter{ch: make(chan *connWrapper, 1)}
@@ -633,16 +735,17 @@ func (c *Client) acquireConn(ctx context.Context) (*connWrapper, error) {
 	select {
 	case cw := <-w.ch:
 		if cw != nil {
-			return cw, nil
+			return cw, true, nil
 		}
 		// A free slot was transferred directly to us; dial a fresh connection.
-		return c.dialSlot(ctx)
+		cwFresh, err := c.dialSlot(ctx)
+		return cwFresh, false, err
 	case <-closedCh:
 		c.cancelWaiter(w)
-		return nil, ErrClientClosed
+		return nil, false, ErrClientClosed
 	case <-waitCtx.Done():
 		c.cancelWaiter(w)
-		return nil, waitCtx.Err()
+		return nil, false, waitCtx.Err()
 	}
 }
 
@@ -740,6 +843,8 @@ func (c *Client) releaseConn(cw *connWrapper, healthy bool) {
 		}
 		return
 	}
+
+	cw.lastUsedNano.Store(time.Now().UnixNano())
 
 	if len(c.waiters) > 0 {
 		w := c.waiters[0]
@@ -873,19 +978,113 @@ func (c *Client) executeBuiltFrame(ctx context.Context, cmd byte, fn func(fb *fr
 	return c.executeFrame(ctx, fb.buf.Bytes())
 }
 
+func isIdempotentReadCommand(cmd byte) bool {
+	switch cmd {
+	case cmdCollectionList,
+		cmdCollectionIndexList,
+		cmdCollectionItemGet,
+		cmdCollectionItemList,
+		cmdCollectionQuery,
+		cmdCollectionSchemaGet:
+		return true
+	default:
+		return false
+	}
+}
+
+func isRetryableDeadSocketErr(ctx context.Context, err error) bool {
+	if err == nil || ctx.Err() != nil {
+		return false
+	}
+	if errors.Is(err, context.Canceled) ||
+		errors.Is(err, context.DeadlineExceeded) ||
+		errors.Is(err, os.ErrDeadlineExceeded) ||
+		errors.Is(err, ErrClientClosed) ||
+		errors.Is(err, ErrProtocol) ||
+		errors.Is(err, ErrPayloadTooLarge) {
+		return false
+	}
+	return true
+}
+
 // executeFrame executes a single stateless command on a pooled connection.
 // Logical server errors (StatusError, StatusNotFound, etc.) return (resp, nil) and keep the socket alive,
 // unless the server closes the connection (StatusBadCommand or invalidated session).
+// For strictly read-only idempotent commands that hit a dead reused idle socket, it transparently
+// discards the dead socket and redials at most once; mutations are NEVER auto-retried after hitting wire.
+// evictIdleUpTo closes and removes all idle connections whose lastUsedNano <= cutoffNano.
+// When a reused idle socket fails with a transport drop (e.g. server restart, failover, or /admin/suspend),
+// every older idle socket in the pool belongs to the same dead generation and is purged in O(N).
+func (c *Client) evictIdleUpTo(cutoffNano int64) {
+	if cutoffNano <= 0 {
+		return
+	}
+	var toClose []net.Conn
+	c.mu.Lock()
+	if !c.isClosed && len(c.idle) > 0 {
+		kept := c.idle[:0]
+		for _, icw := range c.idle {
+			if icw == nil || icw.closed.Load() || icw.conn == nil {
+				c.activeSlots--
+				continue
+			}
+			if icw.lastUsedNano.Load() <= cutoffNano {
+				toClose = append(toClose, icw.conn)
+				icw.closed.Store(true)
+				icw.conn = nil
+				c.activeSlots--
+				continue
+			}
+			kept = append(kept, icw)
+		}
+		for i := len(kept); i < len(c.idle); i++ {
+			c.idle[i] = nil
+		}
+		c.idle = kept
+	}
+	c.mu.Unlock()
+
+	for _, conn := range toClose {
+		_ = conn.Close()
+	}
+}
+
 func (c *Client) executeFrame(ctx context.Context, frame []byte) (*CommandResponse, error) {
-	cw, err := c.acquireConn(ctx)
+	var cmd byte
+	if len(frame) > 0 {
+		cmd = frame[0]
+	}
+
+	cw, reusedIdle, err := c.acquireConnWithState(ctx)
 	if err != nil {
 		return nil, err
 	}
 
 	resp, rtErr := c.roundTrip(ctx, cw, frame)
 	if rtErr != nil {
+		failedAt := cw.lastUsedNano.Load()
 		// Any wire/framing/context error leaves stream state unknown: discard and close socket.
 		c.releaseConn(cw, false)
+		if reusedIdle && isRetryableDeadSocketErr(ctx, rtErr) {
+			c.evictIdleUpTo(failedAt)
+			if isIdempotentReadCommand(cmd) {
+				cw2, _, err2 := c.acquireConnWithState(ctx)
+				if err2 != nil {
+					return nil, err2
+				}
+				resp2, rtErr2 := c.roundTrip(ctx, cw2, frame)
+				if rtErr2 != nil {
+					c.releaseConn(cw2, false)
+					return nil, rtErr2
+				}
+				healthy2 := !serverWillCloseConnection(resp2)
+				if !healthy2 && resp2.StatusCode == StatusUnauthorized {
+					c.markUnauthenticated()
+				}
+				c.releaseConn(cw2, healthy2)
+				return resp2, nil
+			}
+		}
 		return nil, rtErr
 	}
 

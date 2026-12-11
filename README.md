@@ -1,6 +1,6 @@
-# LunaDB Official Go Client (`LunaDB-client-go`)
+# LunaDB Official Go Client (`LunaDB-client-go/v2` — `v2.1.0`)
 
-The official Go connector for **LunaDB v2.0** (`package client`). Provides a thread-safe TLS 1.2+ connection pool, automatic **Protocol v2** capability negotiation (`CmdHello`), typed structured error sentinels (`errors.Is` / `errors.As`), **MVCC Snapshot Isolation** transactions with automatic conflict retry (`RunInTx`), industrial v2 indexes, BSON schema validation, keyset cursor pagination, Fast-Auth HMAC-SHA256 session tokens, full `context.Context` cancellation, and zero-CGO portability across Linux and Windows.
+The official Go connector for **LunaDB v2.1.0** (`package client`, module `github.com/adoboscan21/lunadb-client-go/v2`). Provides a thread-safe TLS 1.2+ connection pool, `lunadb://` connection URI parsing (`ParseURI` / `NewClientFromURI`), Serverless lifecycle options (`LazyConnect`, `MinPoolSize`, `MaxIdleTime`, `WakeRetryAttempts`, safe dead-socket read recovery), mandatory **Protocol v2.1** capability negotiation (`CmdHello`), typed structured error sentinels (`errors.Is` / `errors.As`), **MVCC Snapshot Isolation** transactions with automatic conflict retry (`RunInTx`), industrial v2 indexes, BSON schema validation, keyset cursor pagination, Fast-Auth HMAC-SHA256 session tokens, full `context.Context` cancellation, and zero-CGO portability across Linux and Windows.
 
 ---
 
@@ -25,12 +25,12 @@ The official Go connector for **LunaDB v2.0** (`package client`). Provides a thr
 - **Go 1.24.4+** (`CGO_ENABLED=0` compatible on Linux, macOS, and Windows)
 
 ```bash
-go get github.com/adoboscan21/lunadb-client-go@latest
+go get github.com/adoboscan21/lunadb-client-go/v2@latest
 ```
 
 ```go
 import (
-    lunadb "github.com/adoboscan21/lunadb-client-go"
+    lunadb "github.com/adoboscan21/lunadb-client-go/v2"
     "go.mongodb.org/mongo-driver/bson"
     "go.mongodb.org/mongo-driver/bson/primitive"
 )
@@ -40,22 +40,43 @@ import (
 
 ## 2. Connection, TLS, Fast-Auth & Connection Pool
 
+### Connecting via `lunadb://` URI (`NewClientFromURI` / `ParseURI`)
+
+Both `lunadb://` and `lunadbs://` strictly enforce TLS 1.2+ (`MinVersion: tls.VersionTLS12`), support IPv6 literals, and always redact credentials and tokens on parse errors:
+
+```go
+client, err := lunadb.NewClientFromURI(
+    "lunadb://admin:CHANGE_ME@ep-abc123.us-east-1.lunadb.cloud:5876/default?poolSize=16&maxIdleTime=60s&lazy=true&dialTimeout=5s",
+)
+if err != nil {
+    log.Fatal(err)
+}
+defer client.Close()
+if err := client.Connect(); err != nil {
+    log.Fatal(err)
+}
+```
+
 ### `ClientOptions` Reference
 
 | Field | Type | Default | Description |
 |---|---|---|---|
 | `Host` | `string` | `""` | Server hostname, IPv4, or IPv6 address (formatted safely via `net.JoinHostPort`). |
 | `Port` | `int` | `0` | Server port (e.g., `5876`). |
+| `Database` | `string` | `""` | Optional target database/namespace announced during `CmdHello`. |
 | `Username` | `string` | `""` | Username for `CmdAuthenticate` (max 1,024 B). |
 | `Password` | `string` | `""` | Password for `CmdAuthenticate` (max 72 UTF-8 B for `bcrypt`). |
 | `Token` | `string` | `""` | Optional Fast-Auth HMAC-SHA256 session token (uses `CmdAuthToken` instead of `Username`/`Password`). |
-| `DisableHello` | `bool` | `false` | Opt-out from automatic Protocol v2 `CmdHello` negotiation (enabled by default; automatically falls back to v1 on older servers). |
-| `ServerCertPath` | `string` | `""` | Path to a PEM server/CA certificate file loaded into a strict TLS 1.2+ `RootCAs` pool. |
+| `ServerCertPath` | `string` | `""` | Path to a PEM server/CA certificate file loaded into a strict TLS 1.2+ `RootCAs` pool (uses OS Root CAs when empty). |
 | `ServerCertPEM` | `[]byte` | `nil` | In-memory PEM certificate bytes (takes precedence over `ServerCertPath`). |
 | `ServerName` | `string` | `Host` | Explicit TLS SNI / hostname verification override. |
 | `InsecureSkipVerify` | `bool` | `false` | Skips TLS certificate verification (development/testing only). |
 | `TLSConfig` | `*tls.Config` | `nil` | Custom `*tls.Config` cloned with `MinVersion >= TLS 1.2`. |
-| `PoolSize` | `int` | `10` | Maximum pooled authenticated TLS connections (all sockets configure `TCP_NODELAY`). |
+| `PoolSize` | `int` | `5` | Maximum pooled authenticated TLS connections (all sockets configure `TCP_NODELAY`). |
+| `MinPoolSize` | `int` | `1` *(or `0` if `LazyConnect`)* | Connections eagerly opened during `Connect()`. |
+| `LazyConnect` | `bool` | `false` | Validates credentials & TLS on `Connect()` without opening sockets until the first operation (ideal for Serverless / Lambda / Cloud Run). |
+| `MaxIdleTime` | `time.Duration` | `60s` | Evicts pooled idle connections unused longer than this duration (`< 0` disables). |
+| `WakeRetryAttempts` | `int` | `3` | Bounded backoff retries when dial/handshake encounters `ERR_ENDPOINT_WAKING` (`< 0` disables). |
 | `DialTimeout` | `time.Duration` | `10s` | Timeout covering TCP dial, TLS handshake, `HELLO`, and `AUTH`. |
 | `ReadTimeout` | `time.Duration` | `30s` | Default per-command socket read timeout. |
 | `WriteTimeout` | `time.Duration` | `30s` | Default per-command socket write timeout. |
@@ -72,7 +93,7 @@ import (
     "log"
     "time"
 
-    lunadb "github.com/adoboscan21/lunadb-client-go"
+    lunadb "github.com/adoboscan21/lunadb-client-go/v2"
 )
 
 func main() {
@@ -83,6 +104,7 @@ func main() {
         Password:       "CHANGE_ME_STRONG_ADMIN_PASSWORD",
         ServerCertPath: "certificates/server.crt",
         PoolSize:       16,
+        MaxIdleTime:    60 * time.Second,
         DialTimeout:    5 * time.Second,
         ReadTimeout:    30 * time.Second,
     })
@@ -97,13 +119,13 @@ func main() {
 
     fmt.Println("Authenticated:", client.IsAuthenticated())
     if info := client.ServerInfo(); info != nil {
-        fmt.Printf("Server v%s (proto v%d, role=%s, cluster=%s, caps=%v)\n",
-            info.ServerVersion, info.ProtocolVersion, info.Role, info.ClusterID, info.Capabilities)
+        fmt.Printf("Server v%s (proto v%d, role=%s, term=%d, cluster=%s, caps=%v)\n",
+            info.ServerVersion, info.ProtocolVersion, info.Role, info.Term, info.ClusterID, info.Capabilities)
     }
 }
 ```
 
-> **Thread safety & idempotency:** A `*Client` is safe for concurrent use across goroutines. Degraded/idle-closed pool connections are automatically replaced on acquisition, and the client **never** retries a command after bytes have been written to the wire so non-idempotent mutations are never duplicated.
+> **Thread safety & dead-socket safety:** A `*Client` is safe for concurrent use across goroutines. Expired idle sockets (`MaxIdleTime`) are automatically evicted on acquisition. If a reused idle socket hits an abrupt transport disconnect on a **read-only idempotent command** (`Get`, `Query`, `CollectionList`, `IndexList`, `CollectionItemList`, `SchemaGet`), the pool purges the stale idle generation and redials at most once; **mutations are never retried after writing bytes to the wire**, guaranteeing zero duplicate writes.
 
 ---
 
@@ -465,6 +487,11 @@ Every method on `*Client` and `*Tx` has a `*Context(ctx, ...)` counterpart honor
 | `ErrDiskFull` | `ERR_DISK_FULL` | Server free disk space dropped below safety watermark. |
 | `ErrKeyExists` | `ERR_KEY_EXISTS` | `Set` attempted to insert an already-existing `_id`. |
 | `ErrReadOnlyTx` | `ERR_READ_ONLY_TX` | Write attempted inside a `ReadOnly: true` transaction. |
+| `ErrQuotaExceeded` | `ERR_QUOTA_EXCEEDED` | Tenant disk quota or admin `read_only` quota enforced (`se.IsQuotaExceeded()`). |
+| `ErrRateLimited` | `ERR_RATE_LIMITED` | Tenant operations-per-second rate limit exceeded (`Retryable: true`, `se.IsRateLimited()`). |
+| `ErrTenantSuspended` | `ERR_TENANT_SUSPENDED` | Tenant instance is suspended (`se.IsTenantSuspended()`). |
+| `ErrEndpointWaking` | `ERR_ENDPOINT_WAKING` | Scale-to-Zero endpoint is waking up (`Retryable: true`, `se.IsEndpointWaking()`). |
+| `ErrFencedPrimary` | `ERR_FENCED_PRIMARY` | Primary HA lease expired or fenced (`Retryable: true`, `se.IsFencedPrimary()`). |
 
 ```go
 resp, err := client.CollectionItemSet("users", "u1", doc)
