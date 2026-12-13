@@ -8,6 +8,8 @@ import (
 	"math"
 	"strings"
 	"sync"
+
+	"go.mongodb.org/mongo-driver/bson"
 )
 
 // Protocol CommandType opcodes (1..27) matching LunaDB internal/protocol/protocol.go.
@@ -107,9 +109,34 @@ func getStatusString(status byte) string {
 	}
 }
 
-// serverWillCloseConnection reports whether the LunaDB server closes the TCP/TLS socket
+func isPoolGenerationEvictionCode(code string) bool {
+	return code == ErrCodeFencedPrimary ||
+		code == ErrCodeTenantSuspended ||
+		code == ErrCodeEndpointWaking
+}
+
+func responseStructuredCode(resp *CommandResponse) string {
+	if resp == nil || resp.OK() || len(resp.RawData) == 0 {
+		return ""
+	}
+	val, err := bson.Raw(resp.RawData).LookupErr("code")
+	if err != nil {
+		return ""
+	}
+	code, ok := val.StringValueOK()
+	if !ok {
+		return ""
+	}
+	return code
+}
+
+func responseRequiresPoolEviction(resp *CommandResponse) bool {
+	return isPoolGenerationEvictionCode(responseStructuredCode(resp))
+}
+
+// serverWillCloseConnection reports whether the LunaDB server closes (or must not reuse) the TCP/TLS socket
 // immediately after transmitting this response (protocol framing error, unknown command,
-// pre-auth violation, or session invalidation).
+// pre-auth violation, session invalidation, fenced primary, suspended tenant, or waking endpoint).
 func serverWillCloseConnection(resp *CommandResponse) bool {
 	if resp == nil {
 		return true
@@ -122,6 +149,9 @@ func serverWillCloseConnection(resp *CommandResponse) bool {
 			strings.Contains(resp.Message, "Please authenticate first") {
 			return true
 		}
+	}
+	if responseRequiresPoolEviction(resp) {
+		return true
 	}
 	return false
 }

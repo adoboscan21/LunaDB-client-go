@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"sync"
+	"time"
 
 	"go.mongodb.org/mongo-driver/bson"
 )
@@ -32,7 +33,7 @@ func (c *Client) Begin() (*Tx, error) {
 
 // BeginContext starts a new ACID transaction on a dedicated connection from the pool.
 func (c *Client) BeginContext(ctx context.Context) (*Tx, error) {
-	cw, err := c.acquireConn(ctx)
+	cw, reusedIdle, err := c.acquireConnWithState(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -40,15 +41,34 @@ func (c *Client) BeginContext(ctx context.Context) (*Tx, error) {
 	var beginFrame = [1]byte{cmdBegin}
 	resp, rtErr := c.roundTrip(ctx, cw, beginFrame[:])
 	if rtErr != nil {
+		failedAt := cw.lastUsedNano.Load()
 		c.releaseConn(cw, false)
-		return nil, fmt.Errorf("failed to begin transaction: %w", rtErr)
+		if reusedIdle && isRetryableDeadSocketErr(ctx, rtErr) {
+			c.evictIdleUpTo(failedAt)
+			cw2, _, err2 := c.acquireConnWithState(ctx)
+			if err2 != nil {
+				return nil, fmt.Errorf("failed to begin transaction: %w", err2)
+			}
+			cw = cw2
+			resp, rtErr = c.roundTrip(ctx, cw, beginFrame[:])
+			if rtErr != nil {
+				c.releaseConn(cw, false)
+				return nil, fmt.Errorf("failed to begin transaction: %w", rtErr)
+			}
+		} else {
+			return nil, fmt.Errorf("failed to begin transaction: %w", rtErr)
+		}
 	}
 	if !resp.OK() {
 		healthy := !serverWillCloseConnection(resp)
 		if !healthy && resp.StatusCode == StatusUnauthorized {
 			c.markUnauthenticated()
 		}
+		evictPool := responseRequiresPoolEviction(resp)
 		c.releaseConn(cw, healthy)
+		if evictPool {
+			c.evictIdleUpTo(time.Now().UnixNano())
+		}
 		return nil, fmt.Errorf("failed to begin transaction: %w", resp.Err())
 	}
 
@@ -97,10 +117,14 @@ func (t *Tx) executeFrame(ctx context.Context, frame []byte) (*CommandResponse, 
 		if resp.StatusCode == StatusUnauthorized {
 			t.client.markUnauthenticated()
 		}
+		evictPool := responseRequiresPoolEviction(resp)
 		cw := t.cw
 		t.cw = nil
 		t.closed = true
 		t.client.releaseConn(cw, false)
+		if evictPool {
+			t.client.evictIdleUpTo(time.Now().UnixNano())
+		}
 		return resp, nil
 	}
 
@@ -137,7 +161,11 @@ func (t *Tx) CommitContext(ctx context.Context) (*CommandResponse, error) {
 	if !healthy && resp.StatusCode == StatusUnauthorized {
 		t.client.markUnauthenticated()
 	}
+	evictPool := responseRequiresPoolEviction(resp)
 	t.client.releaseConn(cw, healthy)
+	if evictPool {
+		t.client.evictIdleUpTo(time.Now().UnixNano())
+	}
 	return resp, nil
 }
 
@@ -170,7 +198,11 @@ func (t *Tx) RollbackContext(ctx context.Context) (*CommandResponse, error) {
 	if !healthy && resp.StatusCode == StatusUnauthorized {
 		t.client.markUnauthenticated()
 	}
+	evictPool := responseRequiresPoolEviction(resp)
 	t.client.releaseConn(cw, healthy)
+	if evictPool {
+		t.client.evictIdleUpTo(time.Now().UnixNano())
+	}
 	return resp, nil
 }
 

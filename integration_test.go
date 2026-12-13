@@ -16,6 +16,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -39,7 +40,11 @@ func startRealLunaDBServer(t *testing.T) (port int, certPath string, rootPass, a
 	}
 
 	workDir := t.TempDir()
-	binPath := filepath.Join(workDir, "lunadb-server-test")
+	binName := "lunadb-server-test"
+	if runtime.GOOS == "windows" {
+		binName += ".exe"
+	}
+	binPath := filepath.Join(workDir, binName)
 	buildCmd := exec.Command("go", "build", "-buildvcs=false", "-o", binPath, ".")
 	buildCmd.Dir = serverSrcDir
 	if out, err := buildCmd.CombinedOutput(); err != nil {

@@ -1081,7 +1081,11 @@ func (c *Client) executeFrame(ctx context.Context, frame []byte) (*CommandRespon
 				if !healthy2 && resp2.StatusCode == StatusUnauthorized {
 					c.markUnauthenticated()
 				}
+				evictPool2 := responseRequiresPoolEviction(resp2)
 				c.releaseConn(cw2, healthy2)
+				if evictPool2 {
+					c.evictIdleUpTo(time.Now().UnixNano())
+				}
 				return resp2, nil
 			}
 		}
@@ -1092,6 +1096,10 @@ func (c *Client) executeFrame(ctx context.Context, frame []byte) (*CommandRespon
 	if !healthy && resp.StatusCode == StatusUnauthorized {
 		c.markUnauthenticated()
 	}
+	evictPool := responseRequiresPoolEviction(resp)
 	c.releaseConn(cw, healthy)
+	if evictPool {
+		c.evictIdleUpTo(time.Now().UnixNano())
+	}
 	return resp, nil
 }

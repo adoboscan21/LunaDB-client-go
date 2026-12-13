@@ -167,29 +167,48 @@ func (c *Client) BeginExContext(ctx context.Context, opts TxOptions) (*Tx, error
 	if err != nil {
 		return nil, fmt.Errorf("failed to marshal TxOptions: %w", err)
 	}
-	cw, err := c.acquireConn(ctx)
-	if err != nil {
-		return nil, err
-	}
 	fb, err := acquireFrameBuilder(cmdBeginEx, func(fb *frameBuilder) error {
 		return fb.writeBytes(optsBytes)
 	})
 	if err != nil {
-		c.releaseConn(cw, true)
+		return nil, err
+	}
+	defer releaseFrameBuilder(fb)
+
+	cw, reusedIdle, err := c.acquireConnWithState(ctx)
+	if err != nil {
 		return nil, err
 	}
 	resp, rtErr := c.roundTrip(ctx, cw, fb.buf.Bytes())
-	releaseFrameBuilder(fb)
 	if rtErr != nil {
+		failedAt := cw.lastUsedNano.Load()
 		c.releaseConn(cw, false)
-		return nil, fmt.Errorf("failed to begin transaction: %w", rtErr)
+		if reusedIdle && isRetryableDeadSocketErr(ctx, rtErr) {
+			c.evictIdleUpTo(failedAt)
+			cw2, _, err2 := c.acquireConnWithState(ctx)
+			if err2 != nil {
+				return nil, fmt.Errorf("failed to begin transaction: %w", err2)
+			}
+			cw = cw2
+			resp, rtErr = c.roundTrip(ctx, cw, fb.buf.Bytes())
+			if rtErr != nil {
+				c.releaseConn(cw, false)
+				return nil, fmt.Errorf("failed to begin transaction: %w", rtErr)
+			}
+		} else {
+			return nil, fmt.Errorf("failed to begin transaction: %w", rtErr)
+		}
 	}
 	if !resp.OK() {
 		healthy := !serverWillCloseConnection(resp)
 		if !healthy && resp.StatusCode == StatusUnauthorized {
 			c.markUnauthenticated()
 		}
+		evictPool := responseRequiresPoolEviction(resp)
 		c.releaseConn(cw, healthy)
+		if evictPool {
+			c.evictIdleUpTo(time.Now().UnixNano())
+		}
 		return nil, fmt.Errorf("failed to begin transaction: %w", resp.Err())
 	}
 	return &Tx{
