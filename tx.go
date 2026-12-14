@@ -2,6 +2,7 @@ package client
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sync"
 	"time"
@@ -155,10 +156,11 @@ func (t *Tx) CommitContext(ctx context.Context) (*CommandResponse, error) {
 		return nil, rtErr
 	}
 
-	// Server clears CurrentTransactionID before tm.Commit, so even on logical commit failure
-	// the connection is cleanly outside the transaction unless serverWillCloseConnection is true.
-	healthy := !serverWillCloseConnection(resp)
-	if !healthy && resp.StatusCode == StatusUnauthorized {
+	// Server clears CurrentTransactionID inside HandleCommit, EXCEPT when rejected earlier in the dispatcher
+	// (such as ERR_RATE_LIMITED) where the transaction remains open on the socket. Destroy the socket in that case.
+	rateLimitedBeforeCommit := resp != nil && !resp.OK() && errors.Is(resp.Err(), ErrRateLimited)
+	healthy := !serverWillCloseConnection(resp) && !rateLimitedBeforeCommit
+	if serverWillCloseConnection(resp) && resp != nil && resp.StatusCode == StatusUnauthorized {
 		t.client.markUnauthenticated()
 	}
 	evictPool := responseRequiresPoolEviction(resp)
@@ -199,8 +201,10 @@ func (t *Tx) RollbackContext(ctx context.Context) (*CommandResponse, error) {
 		return nil, rtErr
 	}
 
-	healthy := !serverWillCloseConnection(resp)
-	if !healthy && resp.StatusCode == StatusUnauthorized {
+	// Defense in depth: if ROLLBACK returns ANY non-OK server status (e.g. ERR_RATE_LIMITED), the server may still
+	// hold an active transaction on this connection. Destroy it immediately instead of returning a poisoned socket to the pool.
+	healthy := resp != nil && resp.OK() && !serverWillCloseConnection(resp)
+	if serverWillCloseConnection(resp) && resp != nil && resp.StatusCode == StatusUnauthorized {
 		t.client.markUnauthenticated()
 	}
 	evictPool := responseRequiresPoolEviction(resp)

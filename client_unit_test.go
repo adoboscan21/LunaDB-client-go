@@ -1493,3 +1493,111 @@ func TestEndpointWakingRetryAndV21StructuredErrors(t *testing.T) {
 		}
 	}
 }
+
+func TestTxRollbackErrorEvictsPoisonedConnectionFromPool(t *testing.T) {
+	// Defense in depth: if ROLLBACK fails with a server error (e.g. ERR_RATE_LIMITED) or transport error,
+	// the SDK MUST destroy/evict the dirty connection instead of returning it to the pool, so the next
+	// RunInTx acquires a fresh connection and never hits "A transaction is already in progress".
+	var dialCount atomic.Int32
+	var poisonedBeginRejected atomic.Int32
+	var serverWG sync.WaitGroup
+
+	c := NewClient(ClientOptions{
+		Host:         "127.0.0.1",
+		Port:         5876,
+		Username:     "admin",
+		Password:     "adminpass",
+		PoolSize:     1,
+		ReadTimeout:  2 * time.Second,
+		WriteTimeout: 2 * time.Second,
+	})
+
+	c.testDialHook = func(ctx context.Context) (net.Conn, error) {
+		connID := dialCount.Add(1)
+		clientEnd, serverEnd := net.Pipe()
+		serverWG.Add(1)
+		go func(id int32) {
+			defer serverWG.Done()
+			defer serverEnd.Close()
+			inTx := false
+			for {
+				var cmd [1]byte
+				if _, err := io.ReadFull(serverEnd, cmd[:]); err != nil {
+					return
+				}
+				switch cmd[0] {
+				case cmdHello:
+					if !handleMockHello(serverEnd) {
+						return
+					}
+				case cmdAuthenticate:
+					if !handleMockAuth(serverEnd, "admin", "adminpass") {
+						return
+					}
+				case cmdBegin:
+					if inTx {
+						poisonedBeginRejected.Add(1)
+						_ = mockWriteResp(serverEnd, StatusError, "ERROR: A transaction is already in progress.", nil)
+						continue
+					}
+					inTx = true
+					_ = mockWriteResp(serverEnd, StatusOK, "OK", []byte("tx-"+strconv.Itoa(int(id))))
+				case cmdRollback:
+					if id == 1 {
+						// Simulate server rejecting ROLLBACK with ERR_RATE_LIMITED while leaving tx open on conn #1!
+						errBSON, _ := bson.Marshal(bson.M{
+							"code":      ErrCodeRateLimited,
+							"retryable": true,
+							"message":   "operation rate limit exceeded",
+						})
+						_ = mockWriteResp(serverEnd, StatusError, "ERROR: operation rate limit exceeded", errBSON)
+						continue
+					}
+					if id == 2 {
+						// Simulate abrupt transport failure during ROLLBACK on conn #2!
+						return
+					}
+					inTx = false
+					_ = mockWriteResp(serverEnd, StatusOK, "OK", nil)
+				case cmdCommit:
+					inTx = false
+					_ = mockWriteResp(serverEnd, StatusOK, "OK", nil)
+				default:
+					return
+				}
+			}
+		}(connID)
+		return clientEnd, nil
+	}
+
+	if err := c.Connect(); err != nil {
+		t.Fatalf("Connect failed: %v", err)
+	}
+	defer func() {
+		_ = c.Close()
+		serverWG.Wait()
+	}()
+
+	// Case 1: Callback fails -> Rollback gets ERR_RATE_LIMITED -> conn #1 MUST be discarded.
+	boom := errors.New("callback failure")
+	if err := c.RunInTx(context.Background(), func(tx *Tx) error { return boom }); !errors.Is(err, boom) {
+		t.Fatalf("expected callback error, got %v", err)
+	}
+
+	// Case 2: Next RunInTx dials fresh conn #2; callback fails -> Rollback hits EOF -> conn #2 MUST be discarded.
+	if err := c.RunInTx(context.Background(), func(tx *Tx) error { return boom }); !errors.Is(err, boom) {
+		t.Fatalf("expected callback error on conn #2, got %v", err)
+	}
+
+	// Case 3: Next RunInTx dials fresh conn #3 and commits cleanly with 0 poisoned BEGIN errors.
+	if err := c.RunInTx(context.Background(), func(tx *Tx) error { return nil }); err != nil {
+		t.Fatalf("expected clean RunInTx on fresh conn #3, got %v", err)
+	}
+
+	if got := poisonedBeginRejected.Load(); got != 0 {
+		t.Fatalf("expected 0 'A transaction is already in progress' errors, got %d", got)
+	}
+	if got := dialCount.Load(); got != 3 {
+		t.Fatalf("expected 3 fresh dials (conn #1 & #2 evicted after failed rollbacks), got %d", got)
+	}
+}
