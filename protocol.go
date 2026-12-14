@@ -65,6 +65,12 @@ const (
 	cmdCompact             byte = 36
 	cmdReplStream          byte = 37
 	cmdCollectionItemMutate byte = 38
+	cmdWatch               byte = 39
+
+	// Watch server->client sub-frame kinds
+	watchFrameEvent     byte = 1
+	watchFrameHeartbeat byte = 2
+	watchFrameEnd       byte = 3
 )
 
 // Server ResponseStatus codes (1..6) matching LunaDB internal/protocol/protocol.go.

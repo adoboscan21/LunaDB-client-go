@@ -147,6 +147,8 @@ func (e *HTTPError) Unwrap() error {
 		return client.ErrNumericOverflow
 	case client.ErrCodeImmutableField:
 		return client.ErrImmutableField
+	case client.ErrCodeResumeTokenExpired:
+		return client.ErrResumeTokenExpired
 	case "ERR_PAYLOAD_TOO_LARGE":
 		return client.ErrPayloadTooLarge
 	}

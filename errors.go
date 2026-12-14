@@ -48,6 +48,9 @@ var (
 	ErrTypeMismatch      = errors.New("lunadb: BSON type mismatch for update operator")
 	ErrNumericOverflow   = errors.New("lunadb: numeric overflow in atomic update")
 	ErrImmutableField    = errors.New("lunadb: cannot mutate immutable system field")
+
+	// Protocol v2.2 Change Stream sentinel errors (matchable via errors.Is).
+	ErrResumeTokenExpired = errors.New("lunadb: change stream resume token expired or invalid")
 )
 
 // Protocol v2 / v2.1 / v2.2 structured error code strings returned by LunaDB v2.0+.
@@ -70,8 +73,9 @@ const (
 	ErrCodeInvalidUpdateOp   = "ERR_INVALID_UPDATE_OP"
 	ErrCodeInvalidUpdatePath = "ERR_INVALID_UPDATE_PATH"
 	ErrCodeTypeMismatch      = "ERR_TYPE_MISMATCH"
-	ErrCodeNumericOverflow   = "ERR_NUMERIC_OVERFLOW"
-	ErrCodeImmutableField    = "ERR_IMMUTABLE_FIELD"
+	ErrCodeNumericOverflow    = "ERR_NUMERIC_OVERFLOW"
+	ErrCodeImmutableField     = "ERR_IMMUTABLE_FIELD"
+	ErrCodeResumeTokenExpired = "ERR_RESUME_TOKEN_EXPIRED"
 )
 
 // ServerError represents a non-OK logical status returned by the LunaDB server,
@@ -141,6 +145,8 @@ func (e *ServerError) Unwrap() error {
 		return ErrNumericOverflow
 	case ErrCodeImmutableField:
 		return ErrImmutableField
+	case ErrCodeResumeTokenExpired:
+		return ErrResumeTokenExpired
 	}
 	// Fallback matching for plain text messages
 	msg := strings.ToLower(e.Message)

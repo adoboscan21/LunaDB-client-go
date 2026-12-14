@@ -466,3 +466,38 @@ func (u UpdateOps) MarshalBSON() ([]byte, error) {
 func (u UpdateOps) MarshalJSON() ([]byte, error) {
 	return json.Marshal(u.Build())
 }
+
+// =========================================================================
+// CHANGE STREAMS / CDC TYPES (v2.2+)
+// =========================================================================
+
+// WatchOptions configures a real-time Change Stream subscription (Client.Watch / httpclient.Client.Watch).
+type WatchOptions struct {
+	Collections  []string `bson:"collections,omitempty" json:"collections,omitempty"`
+	Operations   []string `bson:"operations,omitempty" json:"operations,omitempty"`     // "insert", "update", "delete", "collection_drop"
+	ResumeAfter  string   `bson:"resume_after,omitempty" json:"resume_after,omitempty"` // deterministic "v1:<cluster12>:<term16hex>:<lsn16hex>:<op4hex>"
+	StartAtLSN   uint64   `bson:"start_at_lsn,omitempty" json:"start_at_lsn,omitempty"`
+	FullDocument string   `bson:"full_document,omitempty" json:"full_document,omitempty"` // "default", "always", "omit"
+	HeartbeatMs  int64    `bson:"heartbeat_ms,omitempty" json:"heartbeat_ms,omitempty"`
+	MaxAwaitMs   int64    `bson:"max_await_ms,omitempty" json:"max_await_ms,omitempty"`
+}
+
+// UpdateDescription lists modified and removed fields on an "update" ChangeEvent.
+type UpdateDescription struct {
+	UpdatedFields map[string]any `bson:"updated_fields,omitempty" json:"updated_fields,omitempty"`
+	RemovedFields []string       `bson:"removed_fields,omitempty" json:"removed_fields,omitempty"`
+}
+
+// ChangeEvent represents a typed WAL change event emitted by LunaDB Change Streams.
+type ChangeEvent struct {
+	ID                string             `bson:"id" json:"id"`
+	OperationType     string             `bson:"operation_type" json:"operation_type"`
+	ClusterID         string             `bson:"cluster_id" json:"cluster_id"`
+	Term              uint64             `bson:"term" json:"term"`
+	LSN               uint64             `bson:"lsn" json:"lsn"`
+	Timestamp         string             `bson:"timestamp" json:"timestamp"`
+	Collection        string             `bson:"collection" json:"collection"`
+	DocumentKey       string             `bson:"document_key,omitempty" json:"document_key,omitempty"`
+	FullDocument      map[string]any     `bson:"full_document,omitempty" json:"full_document,omitempty"`
+	UpdateDescription *UpdateDescription `bson:"update_description,omitempty" json:"update_description,omitempty"`
+}

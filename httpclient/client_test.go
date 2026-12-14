@@ -275,3 +275,65 @@ func TestHTTPClientCollectionItemMutate(t *testing.T) {
 	}
 }
 
+func TestHTTPClientWatchNDJSON(t *testing.T) {
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/watch" || r.Method != http.MethodPost {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		w.Header().Set("Content-Type", "application/x-ndjson")
+		w.Header().Set("X-LunaDB-Resume-Token", "v1:cls123456789:0000000000000001:0000000000000001:ffff")
+		w.WriteHeader(http.StatusOK)
+		fl, _ := w.(http.Flusher)
+
+		_, _ = w.Write([]byte(`{"type":"ready","resume_token":"v1:cls123456789:0000000000000001:0000000000000001:ffff","term":1,"lsn":1}` + "\n"))
+		if fl != nil {
+			fl.Flush()
+		}
+		_, _ = w.Write([]byte(`{"id":"v1:cls123456789:0000000000000001:0000000000000002:0000","operation_type":"insert","cluster_id":"cls","term":1,"lsn":2,"timestamp":"2026-12-14T00:00:00.000Z","collection":"posts","document_key":"p-9","full_document":{"_id":"p-9","likes":1}}` + "\n"))
+		if fl != nil {
+			fl.Flush()
+		}
+		_, _ = w.Write([]byte(`{"type":"heartbeat","resume_token":"v1:cls123456789:0000000000000001:0000000000000003:ffff","term":1,"lsn":3}` + "\n"))
+		if fl != nil {
+			fl.Flush()
+		}
+	}))
+	defer srv.Close()
+
+	hc, err := NewClient(Options{
+		BaseURL:       srv.URL,
+		Token:         "tok-watch",
+		ServerCertPEM: testCertPEM(srv),
+	})
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	stream, err := hc.Watch(ctx, client.WatchOptions{Collections: []string{"posts"}})
+	if err != nil {
+		t.Fatalf("hc.Watch: %v", err)
+	}
+	defer stream.Close()
+
+	if !stream.Next(ctx) {
+		t.Fatalf("expected Next() == true, err=%v", stream.Err())
+	}
+	ev := stream.Event()
+	if ev.OperationType != "insert" || ev.DocumentKey != "p-9" || ev.LSN != 2 {
+		t.Fatalf("unexpected NDJSON event: %+v", ev)
+	}
+	if stream.Next(ctx) {
+		t.Fatalf("expected EOF false after single event + heartbeat")
+	}
+	if stream.Err() != nil {
+		t.Fatalf("expected nil Err() on clean EOF, got %v", stream.Err())
+	}
+	if stream.ResumeToken() != "v1:cls123456789:0000000000000001:0000000000000003:ffff" {
+		t.Fatalf("expected heartbeat to advance ResumeToken, got %s", stream.ResumeToken())
+	}
+}
+
