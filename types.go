@@ -195,23 +195,44 @@ type UpdateManyItem struct {
 	Patch any    `bson:"patch"`
 }
 
+// TextSearchClause configures an Okapi BM25 full-text search query over an NSFullText index (v2.2+).
+type TextSearchClause struct {
+	Query    string   `bson:"query" json:"query"`
+	Index    string   `bson:"index,omitempty" json:"index,omitempty"`
+	Operator string   `bson:"operator,omitempty" json:"operator,omitempty"` // "or" (default) or "and"
+	Phrases  []string `bson:"phrases,omitempty" json:"phrases,omitempty"`
+	MinScore float64  `bson:"min_score,omitempty" json:"min_score,omitempty"`
+}
+
+// VectorSearchClause configures an HNSW approximate or hybrid nearest-neighbor query (v2.2+).
+type VectorSearchClause struct {
+	Field       string    `bson:"field,omitempty" json:"field,omitempty"`
+	Index       string    `bson:"index,omitempty" json:"index,omitempty"`
+	Vector      []float32 `bson:"vector" json:"vector"`
+	K           int       `bson:"k" json:"k"`
+	EfSearch    int       `bson:"ef_search,omitempty" json:"ef_search,omitempty"`
+	MaxDistance *float64  `bson:"max_distance,omitempty" json:"max_distance,omitempty"`
+}
+
 // Query defines a structured query executed server-side on a collection.
 type Query struct {
-	Filter       map[string]any  `bson:"filter,omitempty"`
-	OrderBy      []OrderByClause `bson:"order_by,omitempty"`
-	Limit        *int            `bson:"limit,omitempty"`
-	Offset       int             `bson:"offset,omitempty"`
-	Count        bool            `bson:"count,omitempty"`
-	Aggregations map[string]any  `bson:"aggregations,omitempty"`
-	GroupBy      []string        `bson:"group_by,omitempty"`
-	Having       map[string]any  `bson:"having,omitempty"`
-	Distinct     string          `bson:"distinct,omitempty"`
-	Projection   []string        `bson:"projection,omitempty"`
-	Lookups      []LookupClause  `bson:"lookups,omitempty"`
-	Explain      bool            `bson:"explain,omitempty"`
-	AfterCursor  string          `bson:"after_cursor,omitempty"`
-	MaxTimeMs    int64           `bson:"max_time_ms,omitempty"`
-	AllowDiskUse bool            `bson:"allow_disk_use,omitempty"`
+	Filter       map[string]any      `bson:"filter,omitempty" json:"filter,omitempty"`
+	Search       *TextSearchClause   `bson:"search,omitempty" json:"search,omitempty"`
+	VectorSearch *VectorSearchClause `bson:"vector_search,omitempty" json:"vector_search,omitempty"`
+	OrderBy      []OrderByClause     `bson:"order_by,omitempty" json:"order_by,omitempty"`
+	Limit        *int                `bson:"limit,omitempty" json:"limit,omitempty"`
+	Offset       int                 `bson:"offset,omitempty" json:"offset,omitempty"`
+	Count        bool                `bson:"count,omitempty" json:"count,omitempty"`
+	Aggregations map[string]any      `bson:"aggregations,omitempty" json:"aggregations,omitempty"`
+	GroupBy      []string            `bson:"group_by,omitempty" json:"group_by,omitempty"`
+	Having       map[string]any      `bson:"having,omitempty" json:"having,omitempty"`
+	Distinct     string              `bson:"distinct,omitempty" json:"distinct,omitempty"`
+	Projection   []string            `bson:"projection,omitempty" json:"projection,omitempty"`
+	Lookups      []LookupClause      `bson:"lookups,omitempty" json:"lookups,omitempty"`
+	Explain      bool                `bson:"explain,omitempty" json:"explain,omitempty"`
+	AfterCursor  string              `bson:"after_cursor,omitempty" json:"after_cursor,omitempty"`
+	MaxTimeMs    int64               `bson:"max_time_ms,omitempty" json:"max_time_ms,omitempty"`
+	AllowDiskUse bool                `bson:"allow_disk_use,omitempty" json:"allow_disk_use,omitempty"`
 }
 
 // ServerInfo describes the server metadata and negotiated capabilities from Protocol v2.1 CmdHello.
@@ -230,27 +251,49 @@ type IndexFieldSpec struct {
 	Direction string `bson:"direction,omitempty" json:"direction,omitempty"`
 }
 
-// IndexSpec defines an industrial v2 index (UNIQUE, composite ASC/DESC, covering, multikey, partial, TTL).
+// FullTextIndexOptions configures an Okapi BM25 inverted full-text index (v2.2+).
+type FullTextIndexOptions struct {
+	Language     string             `bson:"language,omitempty" json:"language,omitempty"` // "none" | "en" | "es"
+	Weights      map[string]float64 `bson:"weights,omitempty" json:"weights,omitempty"`
+	PreserveEnie bool               `bson:"preserve_enie,omitempty" json:"preserve_enie,omitempty"`
+	K1           float64            `bson:"k1,omitempty" json:"k1,omitempty"`
+	B            float64            `bson:"b,omitempty" json:"b,omitempty"`
+}
+
+// VectorIndexOptions configures a Pebble-paged HNSW vector similarity index (v2.2+).
+type VectorIndexOptions struct {
+	Dimensions     int    `bson:"dimensions" json:"dimensions"`                               // 1..4096
+	Metric         string `bson:"metric" json:"metric"`                                       // "cosine" | "dot" | "l2"
+	Quantization   string `bson:"quantization,omitempty" json:"quantization,omitempty"`       // "int8" | "float16" | "float32"
+	M              int    `bson:"m,omitempty" json:"m,omitempty"`                             // default 16
+	EfConstruction int    `bson:"ef_construction,omitempty" json:"ef_construction,omitempty"` // default 128
+}
+
+// IndexSpec defines an industrial v2 index (B-Tree UNIQUE/composite/covering/multikey/partial/TTL, Full-Text BM25, or Vector HNSW).
 type IndexSpec struct {
-	ID                  uint32           `bson:"id,omitempty" json:"id,omitempty"`
-	Name                string           `bson:"name,omitempty" json:"name,omitempty"`
-	Fields              []IndexFieldSpec `bson:"fields" json:"fields"`
-	Unique              bool             `bson:"unique,omitempty" json:"unique,omitempty"`
-	UniqueNullsDistinct *bool            `bson:"unique_nulls_distinct,omitempty" json:"unique_nulls_distinct,omitempty"`
-	PartialFilter       map[string]any   `bson:"partial_filter,omitempty" json:"partial_filter,omitempty"`
-	TTLSeconds          int64            `bson:"ttl_seconds,omitempty" json:"ttl_seconds,omitempty"`
-	Include             []string         `bson:"include,omitempty" json:"include,omitempty"`
-	Multikey            bool             `bson:"multikey,omitempty" json:"multikey,omitempty"`
-	HasCI               bool             `bson:"has_ci,omitempty" json:"has_ci,omitempty"`
-	State               string           `bson:"state,omitempty" json:"state,omitempty"`
+	ID                  uint32                `bson:"id,omitempty" json:"id,omitempty"`
+	Name                string                `bson:"name,omitempty" json:"name,omitempty"`
+	Type                string                `bson:"type,omitempty" json:"type,omitempty"` // "btree" (default) | "fulltext" | "vector"
+	Fields              []IndexFieldSpec      `bson:"fields" json:"fields"`
+	Unique              bool                  `bson:"unique,omitempty" json:"unique,omitempty"`
+	UniqueNullsDistinct *bool                 `bson:"unique_nulls_distinct,omitempty" json:"unique_nulls_distinct,omitempty"`
+	PartialFilter       map[string]any        `bson:"partial_filter,omitempty" json:"partial_filter,omitempty"`
+	TTLSeconds          int64                 `bson:"ttl_seconds,omitempty" json:"ttl_seconds,omitempty"`
+	Include             []string              `bson:"include,omitempty" json:"include,omitempty"`
+	Multikey            bool                  `bson:"multikey,omitempty" json:"multikey,omitempty"`
+	HasCI               bool                  `bson:"has_ci,omitempty" json:"has_ci,omitempty"`
+	FullText            *FullTextIndexOptions `bson:"fulltext,omitempty" json:"fulltext,omitempty"`
+	Vector              *VectorIndexOptions   `bson:"vector,omitempty" json:"vector,omitempty"`
+	State               string                `bson:"state,omitempty" json:"state,omitempty"`
 }
 
 // PropertySchema defines validation constraints on a document property.
 type PropertySchema struct {
-	Type string   `bson:"type,omitempty" json:"type,omitempty"`
-	Min  *float64 `bson:"min,omitempty" json:"min,omitempty"`
-	Max  *float64 `bson:"max,omitempty" json:"max,omitempty"`
-	Enum []any    `bson:"enum,omitempty" json:"enum,omitempty"`
+	Type       string   `bson:"type,omitempty" json:"type,omitempty"`
+	Min        *float64 `bson:"min,omitempty" json:"min,omitempty"`
+	Max        *float64 `bson:"max,omitempty" json:"max,omitempty"`
+	Enum       []any    `bson:"enum,omitempty" json:"enum,omitempty"`
+	Dimensions int      `bson:"dimensions,omitempty" json:"dimensions,omitempty"`
 }
 
 // CollectionSchema configures optional BSON document validation on a collection.

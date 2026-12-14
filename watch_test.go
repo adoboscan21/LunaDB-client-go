@@ -142,3 +142,58 @@ func TestPhaseB_ClientWatchDedicatedSocketHeartbeatAndEnd(t *testing.T) {
 		t.Fatalf("expected final resume token from WatchFrameEnd details, got %s", stream.ResumeToken())
 	}
 }
+
+func TestPhaseC_HybridSearchAndVectorIndexSpecSerialization(t *testing.T) {
+	spec := IndexSpec{
+		Name:   "idx_vec_emb",
+		Type:   "vector",
+		Fields: []IndexFieldSpec{{Field: "embedding"}},
+		Vector: &VectorIndexOptions{
+			Dimensions:     384,
+			Metric:         "cosine",
+			Quantization:   "int8",
+			M:              16,
+			EfConstruction: 128,
+		},
+	}
+	rawSpec, err := bson.Marshal(spec)
+	if err != nil {
+		t.Fatalf("Marshal vector IndexSpec: %v", err)
+	}
+	var decSpec IndexSpec
+	if err := bson.Unmarshal(rawSpec, &decSpec); err != nil {
+		t.Fatalf("Unmarshal vector IndexSpec: %v", err)
+	}
+	if decSpec.Type != "vector" || decSpec.Vector == nil || decSpec.Vector.Dimensions != 384 || decSpec.Vector.Quantization != "int8" {
+		t.Fatalf("roundtrip vector IndexSpec mismatch: %+v", decSpec)
+	}
+
+	maxD := 0.25
+	q := Query{
+		Filter: map[string]any{"field": "active", "op": "=", "value": true},
+		Search: &TextSearchClause{
+			Query:    "distributed engine",
+			Operator: "and",
+			Phrases:  []string{"low latency"},
+			MinScore: 0.5,
+		},
+		VectorSearch: &VectorSearchClause{
+			Field:       "embedding",
+			Vector:      []float32{0.5, -0.25, 0.75},
+			K:           10,
+			EfSearch:    64,
+			MaxDistance: &maxD,
+		},
+	}
+	rawQ, err := bson.Marshal(q)
+	if err != nil {
+		t.Fatalf("Marshal hybrid Query: %v", err)
+	}
+	var decQ Query
+	if err := bson.Unmarshal(rawQ, &decQ); err != nil {
+		t.Fatalf("Unmarshal hybrid Query: %v", err)
+	}
+	if decQ.Search == nil || decQ.Search.Query != "distributed engine" || decQ.VectorSearch == nil || decQ.VectorSearch.K != 10 {
+		t.Fatalf("roundtrip hybrid Query mismatch: %+v", decQ)
+	}
+}
