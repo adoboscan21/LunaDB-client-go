@@ -163,6 +163,11 @@ func (t *Tx) CommitContext(ctx context.Context) (*CommandResponse, error) {
 	}
 	evictPool := responseRequiresPoolEviction(resp)
 	t.client.releaseConn(cw, healthy)
+	if resp != nil && resp.OK() {
+		if lsn := resp.CommitLSN(); lsn > 0 {
+			t.client.ObserveLSN(lsn)
+		}
+	}
 	if evictPool {
 		t.client.evictIdleUpTo(time.Now().UnixNano())
 	}
@@ -200,6 +205,11 @@ func (t *Tx) RollbackContext(ctx context.Context) (*CommandResponse, error) {
 	}
 	evictPool := responseRequiresPoolEviction(resp)
 	t.client.releaseConn(cw, healthy)
+	if resp != nil && resp.OK() {
+		if lsn := resp.CommitLSN(); lsn > 0 {
+			t.client.ObserveLSN(lsn)
+		}
+	}
 	if evictPool {
 		t.client.evictIdleUpTo(time.Now().UnixNano())
 	}

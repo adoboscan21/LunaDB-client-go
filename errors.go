@@ -49,8 +49,9 @@ var (
 	ErrNumericOverflow   = errors.New("lunadb: numeric overflow in atomic update")
 	ErrImmutableField    = errors.New("lunadb: cannot mutate immutable system field")
 
-	// Protocol v2.2 Change Stream sentinel errors (matchable via errors.Is).
+	// Protocol v2.2 / v3.0 Change Stream & Causal Read sentinel errors (matchable via errors.Is).
 	ErrResumeTokenExpired = errors.New("lunadb: change stream resume token expired or invalid")
+	ErrReplicaLagExceeded = errors.New("lunadb: replica lag exceeded causal min_lsn wait budget")
 )
 
 // Protocol v2 / v2.1 / v2.2 structured error code strings returned by LunaDB v2.0+.
@@ -76,6 +77,7 @@ const (
 	ErrCodeNumericOverflow    = "ERR_NUMERIC_OVERFLOW"
 	ErrCodeImmutableField     = "ERR_IMMUTABLE_FIELD"
 	ErrCodeResumeTokenExpired = "ERR_RESUME_TOKEN_EXPIRED"
+	ErrCodeReplicaLagExceeded = "ERR_REPLICA_LAG_EXCEEDED"
 )
 
 // ServerError represents a non-OK logical status returned by the LunaDB server,
@@ -147,6 +149,8 @@ func (e *ServerError) Unwrap() error {
 		return ErrImmutableField
 	case ErrCodeResumeTokenExpired:
 		return ErrResumeTokenExpired
+	case ErrCodeReplicaLagExceeded:
+		return ErrReplicaLagExceeded
 	}
 	// Fallback matching for plain text messages
 	msg := strings.ToLower(e.Message)
@@ -181,5 +185,6 @@ func (e *ServerError) IsRateLimited() bool     { return e != nil && e.Code == Er
 func (e *ServerError) IsTenantSuspended() bool { return e != nil && e.Code == ErrCodeTenantSuspended }
 func (e *ServerError) IsEndpointWaking() bool  { return e != nil && e.Code == ErrCodeEndpointWaking }
 func (e *ServerError) IsFencedPrimary() bool   { return e != nil && e.Code == ErrCodeFencedPrimary }
-func (e *ServerError) IsMVCCConflict() bool    { return e != nil && e.Code == ErrCodeMVCCConflict }
-func (e *ServerError) IsUniqueViolation() bool { return e != nil && e.Code == ErrCodeUniqueViolation }
+func (e *ServerError) IsMVCCConflict() bool       { return e != nil && e.Code == ErrCodeMVCCConflict }
+func (e *ServerError) IsUniqueViolation() bool    { return e != nil && e.Code == ErrCodeUniqueViolation }
+func (e *ServerError) IsReplicaLagExceeded() bool { return e != nil && e.Code == ErrCodeReplicaLagExceeded }

@@ -214,25 +214,38 @@ type VectorSearchClause struct {
 	MaxDistance *float64  `bson:"max_distance,omitempty" json:"max_distance,omitempty"`
 }
 
+// ReadPreference controls whether read operations target the primary exclusively or prefer caught-up read replicas.
+type ReadPreference string
+
+const (
+	// ReadPrimary routes all read operations strictly to the primary node (default, 100% v2.1 compatible).
+	ReadPrimary ReadPreference = "primary"
+	// ReadSecondaryPreferred routes eligible reads to a caught-up read replica with causal SessionLSN (min_lsn)
+	// and falls back transparently to the primary within 40ms if replicas lag or are unavailable.
+	ReadSecondaryPreferred ReadPreference = "secondaryPreferred"
+)
+
 // Query defines a structured query executed server-side on a collection.
 type Query struct {
-	Filter       map[string]any      `bson:"filter,omitempty" json:"filter,omitempty"`
-	Search       *TextSearchClause   `bson:"search,omitempty" json:"search,omitempty"`
-	VectorSearch *VectorSearchClause `bson:"vector_search,omitempty" json:"vector_search,omitempty"`
-	OrderBy      []OrderByClause     `bson:"order_by,omitempty" json:"order_by,omitempty"`
-	Limit        *int                `bson:"limit,omitempty" json:"limit,omitempty"`
-	Offset       int                 `bson:"offset,omitempty" json:"offset,omitempty"`
-	Count        bool                `bson:"count,omitempty" json:"count,omitempty"`
-	Aggregations map[string]any      `bson:"aggregations,omitempty" json:"aggregations,omitempty"`
-	GroupBy      []string            `bson:"group_by,omitempty" json:"group_by,omitempty"`
-	Having       map[string]any      `bson:"having,omitempty" json:"having,omitempty"`
-	Distinct     string              `bson:"distinct,omitempty" json:"distinct,omitempty"`
-	Projection   []string            `bson:"projection,omitempty" json:"projection,omitempty"`
-	Lookups      []LookupClause      `bson:"lookups,omitempty" json:"lookups,omitempty"`
-	Explain      bool                `bson:"explain,omitempty" json:"explain,omitempty"`
-	AfterCursor  string              `bson:"after_cursor,omitempty" json:"after_cursor,omitempty"`
-	MaxTimeMs    int64               `bson:"max_time_ms,omitempty" json:"max_time_ms,omitempty"`
-	AllowDiskUse bool                `bson:"allow_disk_use,omitempty" json:"allow_disk_use,omitempty"`
+	Filter         map[string]any      `bson:"filter,omitempty" json:"filter,omitempty"`
+	Search         *TextSearchClause   `bson:"search,omitempty" json:"search,omitempty"`
+	VectorSearch   *VectorSearchClause `bson:"vector_search,omitempty" json:"vector_search,omitempty"`
+	OrderBy        []OrderByClause     `bson:"order_by,omitempty" json:"order_by,omitempty"`
+	Limit          *int                `bson:"limit,omitempty" json:"limit,omitempty"`
+	Offset         int                 `bson:"offset,omitempty" json:"offset,omitempty"`
+	Count          bool                `bson:"count,omitempty" json:"count,omitempty"`
+	Aggregations   map[string]any      `bson:"aggregations,omitempty" json:"aggregations,omitempty"`
+	GroupBy        []string            `bson:"group_by,omitempty" json:"group_by,omitempty"`
+	Having         map[string]any      `bson:"having,omitempty" json:"having,omitempty"`
+	Distinct       string              `bson:"distinct,omitempty" json:"distinct,omitempty"`
+	Projection     []string            `bson:"projection,omitempty" json:"projection,omitempty"`
+	Lookups        []LookupClause      `bson:"lookups,omitempty" json:"lookups,omitempty"`
+	Explain        bool                `bson:"explain,omitempty" json:"explain,omitempty"`
+	AfterCursor    string              `bson:"after_cursor,omitempty" json:"after_cursor,omitempty"`
+	MaxTimeMs      int64               `bson:"max_time_ms,omitempty" json:"max_time_ms,omitempty"`
+	AllowDiskUse   bool                `bson:"allow_disk_use,omitempty" json:"allow_disk_use,omitempty"`
+	MinLSN         uint64              `bson:"min_lsn,omitempty" json:"min_lsn,omitempty"`
+	ReadPreference ReadPreference      `bson:"read_preference,omitempty" json:"read_preference,omitempty"`
 }
 
 // ServerInfo describes the server metadata and negotiated capabilities from Protocol v2.1 CmdHello.
@@ -355,6 +368,7 @@ type ClientOptions struct {
 	ReadTimeout    time.Duration
 	WriteTimeout   time.Duration
 	AcquireTimeout time.Duration
+	ReadPreference ReadPreference // Default ReadPrimary ("primary")
 }
 
 // String returns a redacted representation of ClientOptions without exposing Password or Token.

@@ -308,6 +308,14 @@ func (c *Client) CollectionQuery(collectionName string, query Query) (*CommandRe
 
 // CollectionQueryContext executes a structured query respecting ctx.
 func (c *Client) CollectionQueryContext(ctx context.Context, collectionName string, query Query) (*CommandResponse, error) {
+	if query.ReadPreference == "" && c != nil && c.readPreference != "" && c.readPreference != ReadPrimary {
+		query.ReadPreference = c.readPreference
+	}
+	if query.ReadPreference == ReadSecondaryPreferred && query.MinLSN == 0 && c != nil {
+		if lsn := c.SessionLSN(); lsn > 0 {
+			query.MinLSN = lsn
+		}
+	}
 	queryBytes, err := bson.Marshal(query)
 	if err != nil {
 		return nil, fmt.Errorf("bson marshal query error: %w", err)

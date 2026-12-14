@@ -90,8 +90,10 @@ type Client struct {
 	inUse         map[*connWrapper]struct{}
 	activeSlots   int
 	waiters       []*poolWaiter
-	authenticated atomic.Bool
-	serverInfo    *ServerInfo
+	authenticated    atomic.Bool
+	serverInfo       *ServerInfo
+	readPreference   ReadPreference
+	lastSeenWriteLSN atomic.Uint64
 
 	// testDialHook allows unit tests to inject custom transports (e.g. net.Pipe) cleanly.
 	testDialHook func(ctx context.Context) (net.Conn, error)
@@ -171,6 +173,7 @@ func NewClient(opts ClientOptions) *Client {
 		minPoolSize:    minPoolSize,
 		lazyConnect:    opts.LazyConnect,
 		maxIdleTime:    maxIdleTime,
+		readPreference: opts.ReadPreference,
 		wakeRetries:    wakeRetries,
 		dialTimeout:    dialTimeout,
 		readTimeout:    readTimeout,
@@ -1101,5 +1104,42 @@ func (c *Client) executeFrame(ctx context.Context, frame []byte) (*CommandRespon
 	if evictPool {
 		c.evictIdleUpTo(time.Now().UnixNano())
 	}
+	if resp != nil && resp.OK() {
+		if lsn := resp.CommitLSN(); lsn > 0 {
+			c.ObserveLSN(lsn)
+		}
+	}
 	return resp, nil
+}
+
+// SessionLSN returns the highest durable write CommitLSN observed by this Client instance (0 if none).
+func (c *Client) SessionLSN() uint64 {
+	if c == nil {
+		return 0
+	}
+	return c.lastSeenWriteLSN.Load()
+}
+
+// ObserveLSN monotonically advances the Client's causal SessionLSN watermark when lsn > SessionLSN().
+func (c *Client) ObserveLSN(lsn uint64) {
+	if c == nil || lsn == 0 {
+		return
+	}
+	for {
+		cur := c.lastSeenWriteLSN.Load()
+		if lsn <= cur {
+			return
+		}
+		if c.lastSeenWriteLSN.CompareAndSwap(cur, lsn) {
+			return
+		}
+	}
+}
+
+// ReadPreference returns the Client's configured default ReadPreference (ReadPrimary when unset).
+func (c *Client) ReadPreference() ReadPreference {
+	if c == nil || c.readPreference == "" {
+		return ReadPrimary
+	}
+	return c.readPreference
 }

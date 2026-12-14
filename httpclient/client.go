@@ -13,8 +13,10 @@ import (
 	"math/rand/v2"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	client "github.com/adoboscan21/lunadb-client-go/v2"
@@ -57,6 +59,32 @@ type Options struct {
 	TLSConfig *tls.Config
 	// HTTPClient optionally overrides the underlying *http.Client.
 	HTTPClient *http.Client
+	// ReadPreference sets the default read routing policy (default client.ReadPrimary; client.ReadSecondaryPreferred enables causal replica reads).
+	ReadPreference client.ReadPreference
+}
+
+// ReadOptions overrides causal read preference and minimum LSN watermark for an individual read request via WithReadOptions(ctx, ...).
+type ReadOptions struct {
+	ReadPreference client.ReadPreference
+	MinLSN         uint64
+}
+
+type readOptionsCtxKey struct{}
+
+// WithReadOptions attaches per-call causal ReadOptions (ReadPreference / MinLSN) to ctx.
+func WithReadOptions(ctx context.Context, opts ReadOptions) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, readOptionsCtxKey{}, opts)
+}
+
+func extractReadOptions(ctx context.Context) (ReadOptions, bool) {
+	if ctx == nil {
+		return ReadOptions{}, false
+	}
+	v, ok := ctx.Value(readOptionsCtxKey{}).(ReadOptions)
+	return v, ok
 }
 
 // String returns a redacted summary of Options without exposing Password or Token.
@@ -149,6 +177,8 @@ func (e *HTTPError) Unwrap() error {
 		return client.ErrImmutableField
 	case client.ErrCodeResumeTokenExpired:
 		return client.ErrResumeTokenExpired
+	case client.ErrCodeReplicaLagExceeded:
+		return client.ErrReplicaLagExceeded
 	case "ERR_PAYLOAD_TOO_LARGE":
 		return client.ErrPayloadTooLarge
 	}
@@ -160,8 +190,9 @@ func (e *HTTPError) IsRateLimited() bool     { return e != nil && e.Code == clie
 func (e *HTTPError) IsTenantSuspended() bool { return e != nil && e.Code == client.ErrCodeTenantSuspended }
 func (e *HTTPError) IsEndpointWaking() bool  { return e != nil && e.Code == client.ErrCodeEndpointWaking }
 func (e *HTTPError) IsFencedPrimary() bool   { return e != nil && e.Code == client.ErrCodeFencedPrimary }
-func (e *HTTPError) IsMVCCConflict() bool    { return e != nil && e.Code == client.ErrCodeMVCCConflict }
-func (e *HTTPError) IsUniqueViolation() bool { return e != nil && e.Code == client.ErrCodeUniqueViolation }
+func (e *HTTPError) IsMVCCConflict() bool       { return e != nil && e.Code == client.ErrCodeMVCCConflict }
+func (e *HTTPError) IsUniqueViolation() bool    { return e != nil && e.Code == client.ErrCodeUniqueViolation }
+func (e *HTTPError) IsReplicaLagExceeded() bool { return e != nil && e.Code == client.ErrCodeReplicaLagExceeded }
 
 // Client is a concurrency-safe HTTP/2 Edge client for LunaDB v2.1+.
 type Client struct {
@@ -175,8 +206,10 @@ type Client struct {
 	maxResponseBytes int64
 	httpClient       *http.Client
 
-	mu          sync.RWMutex
-	bearerToken string
+	mu               sync.RWMutex
+	bearerToken      string
+	readPreference   client.ReadPreference
+	lastSeenWriteLSN atomic.Uint64
 }
 
 // NewClient validates opts and constructs a new HTTP/2 Edge Client.
@@ -251,7 +284,62 @@ func NewClient(opts Options) (*Client, error) {
 		maxResponseBytes: maxResp,
 		httpClient:       hc,
 		bearerToken:      strings.TrimSpace(opts.Token),
+		readPreference:   opts.ReadPreference,
 	}, nil
+}
+
+// SessionLSN returns the highest durable write CommitLSN observed by this Client instance (from X-LunaDB-LSN or commit_lsn).
+func (c *Client) SessionLSN() uint64 {
+	if c == nil {
+		return 0
+	}
+	return c.lastSeenWriteLSN.Load()
+}
+
+// ObserveLSN monotonically advances the Client's causal SessionLSN watermark when lsn > SessionLSN().
+func (c *Client) ObserveLSN(lsn uint64) {
+	if c == nil || lsn == 0 {
+		return
+	}
+	for {
+		cur := c.lastSeenWriteLSN.Load()
+		if lsn <= cur {
+			return
+		}
+		if c.lastSeenWriteLSN.CompareAndSwap(cur, lsn) {
+			return
+		}
+	}
+}
+
+// ReadPreference returns the Client's default ReadPreference (client.ReadPrimary when unset).
+func (c *Client) ReadPreference() client.ReadPreference {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	if c.readPreference == "" {
+		return client.ReadPrimary
+	}
+	return c.readPreference
+}
+
+// SetReadPreference dynamically updates the Client's default ReadPreference.
+func (c *Client) SetReadPreference(pref client.ReadPreference) {
+	c.mu.Lock()
+	c.readPreference = pref
+	c.mu.Unlock()
+}
+
+func isHTTPReadOperation(path string, body any) bool {
+	if path == "/v1/query" {
+		return true
+	}
+	if path == "/v1/rpc" {
+		if m, ok := body.(map[string]any); ok {
+			op, _ := m["op"].(string)
+			return op == "get" || op == "query"
+		}
+	}
+	return false
 }
 
 // Token returns the currently cached Bearer session token, if any.
@@ -364,6 +452,27 @@ func (c *Client) requestJSON(ctx context.Context, method, path string, body any,
 		if c.endpoint != "" {
 			req.Header.Set("X-LunaDB-Endpoint", c.endpoint)
 		}
+		if isHTTPReadOperation(path, body) {
+			pref := c.ReadPreference()
+			var minLSN uint64
+			if ro, hasRO := extractReadOptions(ctx); hasRO {
+				if ro.ReadPreference != "" {
+					pref = ro.ReadPreference
+				}
+				minLSN = ro.MinLSN
+			}
+			if pref == client.ReadSecondaryPreferred {
+				req.Header.Set("X-LunaDB-Read-Preference", string(client.ReadSecondaryPreferred))
+				if minLSN == 0 {
+					minLSN = c.SessionLSN()
+				}
+				if minLSN > 0 {
+					req.Header.Set("X-LunaDB-Min-LSN", strconv.FormatUint(minLSN, 10))
+				}
+			} else if minLSN > 0 {
+				req.Header.Set("X-LunaDB-Min-LSN", strconv.FormatUint(minLSN, 10))
+			}
+		}
 
 		var usedBearer bool
 		var usedToken string
@@ -390,15 +499,25 @@ func (c *Client) requestJSON(ctx context.Context, method, path string, body any,
 			return fmt.Errorf("%w: HTTP response exceeded %d bytes", client.ErrPayloadTooLarge, c.maxResponseBytes)
 		}
 
+		if lsnHdr := strings.TrimSpace(resp.Header.Get("X-LunaDB-LSN")); lsnHdr != "" {
+			if parsed, pErr := strconv.ParseUint(lsnHdr, 10, 64); pErr == nil && parsed > 0 {
+				c.ObserveLSN(parsed)
+			}
+		}
+
 		var env struct {
 			OK        *bool          `json:"ok"`
 			Code      string         `json:"code"`
 			Error     string         `json:"error"`
 			Retryable bool           `json:"retryable"`
 			Details   map[string]any `json:"details"`
+			CommitLSN uint64         `json:"commit_lsn"`
 		}
 		if len(bytes.TrimSpace(rawResp)) > 0 {
 			_ = json.Unmarshal(rawResp, &env)
+		}
+		if env.CommitLSN > 0 {
+			c.ObserveLSN(env.CommitLSN)
 		}
 
 		isErr := resp.StatusCode < 200 || resp.StatusCode >= 300 || resp.StatusCode == http.StatusAccepted || (env.OK != nil && !*env.OK)
