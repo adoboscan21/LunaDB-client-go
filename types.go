@@ -2,7 +2,10 @@ package client
 
 import (
 	"crypto/tls"
+	"encoding/json"
 	"fmt"
+	"strconv"
+	"strings"
 	"time"
 
 	"go.mongodb.org/mongo-driver/bson"
@@ -48,6 +51,36 @@ func (r *CommandResponse) Err() error {
 		}
 	}
 	return se
+}
+
+// CommitLSN extracts the durable replication LSN reported by the server for a mutation response (0 if unavailable).
+func (r *CommandResponse) CommitLSN() uint64 {
+	if r == nil {
+		return 0
+	}
+	if len(r.RawData) >= 5 {
+		if rv, err := bson.Raw(r.RawData).LookupErr("commit_lsn"); err == nil {
+			switch rv.Type {
+			case bson.TypeInt64:
+				if v := rv.Int64(); v > 0 {
+					return uint64(v)
+				}
+			case bson.TypeInt32:
+				if v := rv.Int32(); v > 0 {
+					return uint64(v)
+				}
+			}
+		}
+	}
+	if idx := strings.LastIndex(r.Message, "[lsn="); idx >= 0 {
+		tail := r.Message[idx+5:]
+		if end := strings.IndexByte(tail, ']'); end > 0 {
+			if parsed, err := strconv.ParseUint(tail[:end], 10, 64); err == nil {
+				return parsed
+			}
+		}
+	}
+	return 0
 }
 
 // NextCursor extracts the keyset pagination cursor ("next_cursor") from a query response, if present.
@@ -285,4 +318,151 @@ type ClientOptions struct {
 func (o ClientOptions) String() string {
 	return fmt.Sprintf("ClientOptions{Host:%q, Port:%d, Database:%q, Username:%q, Password:<redacted>, TokenPresent:%v, PoolSize:%d, LazyConnect:%v, InsecureSkipVerify:%v}",
 		o.Host, o.Port, o.Database, o.Username, o.Token != "", o.PoolSize, o.LazyConnect, o.InsecureSkipVerify)
+}
+
+// =========================================================================
+// ATOMIC IN-PLACE UPDATE OPERATORS & MUTATE TYPES (v2.2+)
+// =========================================================================
+
+// MutateOptions configures atomic single-RTT conditional updates or upserts (CollectionItemMutate).
+type MutateOptions struct {
+	Condition      map[string]any `bson:"condition,omitempty" json:"condition,omitempty"`
+	Upsert         bool           `bson:"upsert,omitempty" json:"upsert,omitempty"`
+	ReturnDocument string         `bson:"return_document,omitempty" json:"return_document,omitempty"` // "after" (default), "before", "none"
+}
+
+// MutateResult describes the outcome of CollectionItemMutate.
+type MutateResult struct {
+	Matched     bool
+	Modified    bool
+	Upserted    bool
+	Exists      bool
+	Key         string
+	CommitLSN   uint64
+	RawDocument []byte
+	Response    *CommandResponse
+}
+
+// Value unmarshals the returned document BSON (if any) into v.
+func (r *MutateResult) Value(v any) error {
+	if r == nil || len(r.RawDocument) == 0 {
+		return ErrNoData
+	}
+	return bson.Unmarshal(r.RawDocument, v)
+}
+
+// UpdateOps is a fluent builder for LunaDB v2.2+ atomic in-place update operators
+// ($inc, $set, $unset, $min, $max, $push, $addToSet, $pull).
+type UpdateOps struct {
+	ops map[string]map[string]any
+}
+
+// NewUpdateOps initializes a fluent atomic update builder.
+func NewUpdateOps() *UpdateOps {
+	return &UpdateOps{ops: make(map[string]map[string]any)}
+}
+
+// Update is a shorthand alias for NewUpdateOps.
+func Update() *UpdateOps {
+	return NewUpdateOps()
+}
+
+func (u *UpdateOps) ensureOp(op string) map[string]any {
+	if u.ops == nil {
+		u.ops = make(map[string]map[string]any)
+	}
+	m, ok := u.ops[op]
+	if !ok {
+		m = make(map[string]any)
+		u.ops[op] = m
+	}
+	return m
+}
+
+// Set assigns value to field (supports dot-notation such as "profile.name").
+func (u *UpdateOps) Set(field string, value any) *UpdateOps {
+	u.ensureOp("$set")[field] = value
+	return u
+}
+
+// Unset removes one or more fields (supports dot-notation).
+func (u *UpdateOps) Unset(fields ...string) *UpdateOps {
+	m := u.ensureOp("$unset")
+	for _, f := range fields {
+		m[f] = int32(1)
+	}
+	return u
+}
+
+// Inc atomically increments field by delta (int32, int64, or float64).
+func (u *UpdateOps) Inc(field string, delta any) *UpdateOps {
+	u.ensureOp("$inc")[field] = delta
+	return u
+}
+
+// Min updates field only if value is strictly less than the current value.
+func (u *UpdateOps) Min(field string, value any) *UpdateOps {
+	u.ensureOp("$min")[field] = value
+	return u
+}
+
+// Max updates field only if value is strictly greater than the current value.
+func (u *UpdateOps) Max(field string, value any) *UpdateOps {
+	u.ensureOp("$max")[field] = value
+	return u
+}
+
+// Push appends value to an array field.
+func (u *UpdateOps) Push(field string, value any) *UpdateOps {
+	u.ensureOp("$push")[field] = value
+	return u
+}
+
+// PushEach appends multiple values to an array field with an optional $slice cap (negative keeps last |N|).
+func (u *UpdateOps) PushEach(field string, values []any, slice ...int) *UpdateOps {
+	mod := map[string]any{"$each": values}
+	if len(slice) > 0 {
+		mod["$slice"] = slice[0]
+	}
+	u.ensureOp("$push")[field] = mod
+	return u
+}
+
+// AddToSet appends value to an array field only if an equivalent BSON value is not already present.
+func (u *UpdateOps) AddToSet(field string, value any) *UpdateOps {
+	u.ensureOp("$addToSet")[field] = value
+	return u
+}
+
+// AddToSetEach appends each distinct non-present value to an array field.
+func (u *UpdateOps) AddToSetEach(field string, values []any) *UpdateOps {
+	u.ensureOp("$addToSet")[field] = map[string]any{"$each": values}
+	return u
+}
+
+// Pull removes all array elements matching value or predicate (e.g. map[string]any{"$lte": 0}).
+func (u *UpdateOps) Pull(field string, valueOrPredicate any) *UpdateOps {
+	u.ensureOp("$pull")[field] = valueOrPredicate
+	return u
+}
+
+// Build returns the raw operator map ready for BSON or JSON serialization.
+func (u *UpdateOps) Build() map[string]any {
+	out := make(map[string]any, len(u.ops))
+	for k, v := range u.ops {
+		cp := make(map[string]any, len(v))
+		for fk, fv := range v {
+			cp[fk] = fv
+		}
+		out[k] = cp
+	}
+	return out
+}
+
+func (u UpdateOps) MarshalBSON() ([]byte, error) {
+	return bson.Marshal(u.Build())
+}
+
+func (u UpdateOps) MarshalJSON() ([]byte, error) {
+	return json.Marshal(u.Build())
 }

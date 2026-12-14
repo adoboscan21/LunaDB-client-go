@@ -140,6 +140,102 @@ func (c *Client) IssueAuthToken(ttlSeconds uint32) (*TokenResult, error) {
 	return c.IssueAuthTokenContext(context.Background(), ttlSeconds)
 }
 
+func encodeMutateRequestBSON(update any, opts ...MutateOptions) ([]byte, error) {
+	if update == nil {
+		return nil, fmt.Errorf("mutate update payload cannot be nil")
+	}
+	var opt MutateOptions
+	if len(opts) > 0 {
+		opt = opts[0]
+	}
+	updBytes, err := bson.Marshal(update)
+	if err != nil {
+		return nil, fmt.Errorf("failed to marshal mutate update: %w", err)
+	}
+	doc := bson.D{
+		{Key: "update", Value: bson.RawValue{Type: bson.TypeEmbeddedDocument, Value: updBytes}},
+	}
+	if len(opt.Condition) > 0 {
+		doc = append(doc, bson.E{Key: "condition", Value: opt.Condition})
+	}
+	if opt.Upsert {
+		doc = append(doc, bson.E{Key: "upsert", Value: true})
+	}
+	if opt.ReturnDocument != "" {
+		doc = append(doc, bson.E{Key: "return_document", Value: opt.ReturnDocument})
+	}
+	return bson.Marshal(doc)
+}
+
+func decodeMutateWireResponse(resp *CommandResponse) (*MutateResult, error) {
+	if resp == nil {
+		return nil, ErrProtocol
+	}
+	if !resp.OK() {
+		return nil, resp.Err()
+	}
+	var wire struct {
+		Matched   bool     `bson:"matched"`
+		Modified  bool     `bson:"modified"`
+		Upserted  bool     `bson:"upserted"`
+		Exists    bool     `bson:"exists"`
+		Key       string   `bson:"key"`
+		CommitLSN int64    `bson:"commit_lsn"`
+		Document  bson.Raw `bson:"document"`
+	}
+	if len(resp.RawData) > 0 {
+		if err := bson.Unmarshal(resp.RawData, &wire); err != nil {
+			return nil, err
+		}
+	}
+	lsn := resp.CommitLSN()
+	if lsn == 0 && wire.CommitLSN > 0 {
+		lsn = uint64(wire.CommitLSN)
+	}
+	var rawDoc []byte
+	if len(wire.Document) > 0 {
+		rawDoc = append([]byte(nil), wire.Document...)
+	}
+	return &MutateResult{
+		Matched:     wire.Matched,
+		Modified:    wire.Modified,
+		Upserted:    wire.Upserted,
+		Exists:      wire.Exists,
+		Key:         wire.Key,
+		CommitLSN:   lsn,
+		RawDocument: rawDoc,
+		Response:    resp,
+	}, nil
+}
+
+// CollectionItemMutate executes an atomic single-RTT conditional in-place update or upsert (CmdCollectionItemMutate = 38).
+func (c *Client) CollectionItemMutate(collectionName, key string, update any, opts ...MutateOptions) (*MutateResult, error) {
+	return c.CollectionItemMutateContext(context.Background(), collectionName, key, update, opts...)
+}
+
+func (c *Client) CollectionItemMutateContext(ctx context.Context, collectionName, key string, update any, opts ...MutateOptions) (*MutateResult, error) {
+	if collectionName == "" {
+		return nil, fmt.Errorf("collection name cannot be empty")
+	}
+	reqBytes, err := encodeMutateRequestBSON(update, opts...)
+	if err != nil {
+		return nil, err
+	}
+	resp, err := c.executeBuiltFrame(ctx, cmdCollectionItemMutate, func(fb *frameBuilder) error {
+		if err := fb.writeString(collectionName); err != nil {
+			return err
+		}
+		if err := fb.writeString(key); err != nil {
+			return err
+		}
+		return fb.writeBytes(reqBytes)
+	})
+	if err != nil {
+		return nil, err
+	}
+	return decodeMutateWireResponse(resp)
+}
+
 func (c *Client) IssueAuthTokenContext(ctx context.Context, ttlSeconds uint32) (*TokenResult, error) {
 	resp, err := c.executeBuiltFrame(ctx, cmdTokenIssue, func(fb *frameBuilder) error {
 		return fb.writeUint32(ttlSeconds)

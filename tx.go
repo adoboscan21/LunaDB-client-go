@@ -401,3 +401,32 @@ func (t *Tx) CollectionDeleteWhereContext(ctx context.Context, collectionName st
 	}
 	return t.executeFrame(ctx, frame)
 }
+
+// CollectionItemMutate executes an atomic conditional in-place update or upsert within the active transaction (Read-Your-Own-Writes).
+func (t *Tx) CollectionItemMutate(collectionName, key string, update any, opts ...MutateOptions) (*MutateResult, error) {
+	return t.CollectionItemMutateContext(context.Background(), collectionName, key, update, opts...)
+}
+
+// CollectionItemMutateContext executes an atomic conditional in-place update or upsert within the transaction respecting ctx.
+func (t *Tx) CollectionItemMutateContext(ctx context.Context, collectionName, key string, update any, opts ...MutateOptions) (*MutateResult, error) {
+	if collectionName == "" {
+		return nil, fmt.Errorf("collection name cannot be empty")
+	}
+	reqBytes, err := encodeMutateRequestBSON(update, opts...)
+	if err != nil {
+		return nil, err
+	}
+	resp, err := t.executeBuiltFrame(ctx, cmdCollectionItemMutate, func(fb *frameBuilder) error {
+		if err := fb.writeString(collectionName); err != nil {
+			return err
+		}
+		if err := fb.writeString(key); err != nil {
+			return err
+		}
+		return fb.writeBytes(reqBytes)
+	})
+	if err != nil {
+		return nil, err
+	}
+	return decodeMutateWireResponse(resp)
+}

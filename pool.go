@@ -578,7 +578,7 @@ func (c *Client) performHello(ctx context.Context, cw *connWrapper, database str
 		"capabilities": []string{
 			"structured_errors", "index_v2", "schema", "tx_options",
 			"auth_token", "cursor", "analyze", "compact",
-			"quota_errors", "timelines",
+			"quota_errors", "timelines", "atomic_ops",
 		},
 	}
 	if database != "" {

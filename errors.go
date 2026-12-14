@@ -41,9 +41,16 @@ var (
 	ErrTenantSuspended = errors.New("lunadb: tenant instance is suspended")
 	ErrEndpointWaking  = errors.New("lunadb: database endpoint is waking up")
 	ErrFencedPrimary   = errors.New("lunadb: primary lease expired or fenced")
+
+	// Protocol v2.2 Atomic Update Operator sentinel errors (matchable via errors.Is).
+	ErrInvalidUpdateOp   = errors.New("lunadb: invalid atomic update operator or conflicting paths")
+	ErrInvalidUpdatePath = errors.New("lunadb: invalid or non-object intermediate update path")
+	ErrTypeMismatch      = errors.New("lunadb: BSON type mismatch for update operator")
+	ErrNumericOverflow   = errors.New("lunadb: numeric overflow in atomic update")
+	ErrImmutableField    = errors.New("lunadb: cannot mutate immutable system field")
 )
 
-// Protocol v2 / v2.1 structured error code strings returned by LunaDB v2.0+.
+// Protocol v2 / v2.1 / v2.2 structured error code strings returned by LunaDB v2.0+.
 const (
 	ErrCodeMVCCConflict      = "ERR_MVCC_CONFLICT"
 	ErrCodeUniqueViolation   = "ERR_UNIQUE_VIOLATION"
@@ -60,6 +67,11 @@ const (
 	ErrCodeTenantSuspended   = "ERR_TENANT_SUSPENDED"
 	ErrCodeEndpointWaking    = "ERR_ENDPOINT_WAKING"
 	ErrCodeFencedPrimary     = "ERR_FENCED_PRIMARY"
+	ErrCodeInvalidUpdateOp   = "ERR_INVALID_UPDATE_OP"
+	ErrCodeInvalidUpdatePath = "ERR_INVALID_UPDATE_PATH"
+	ErrCodeTypeMismatch      = "ERR_TYPE_MISMATCH"
+	ErrCodeNumericOverflow   = "ERR_NUMERIC_OVERFLOW"
+	ErrCodeImmutableField    = "ERR_IMMUTABLE_FIELD"
 )
 
 // ServerError represents a non-OK logical status returned by the LunaDB server,
@@ -119,6 +131,16 @@ func (e *ServerError) Unwrap() error {
 		return ErrEndpointWaking
 	case ErrCodeFencedPrimary:
 		return ErrFencedPrimary
+	case ErrCodeInvalidUpdateOp:
+		return ErrInvalidUpdateOp
+	case ErrCodeInvalidUpdatePath:
+		return ErrInvalidUpdatePath
+	case ErrCodeTypeMismatch:
+		return ErrTypeMismatch
+	case ErrCodeNumericOverflow:
+		return ErrNumericOverflow
+	case ErrCodeImmutableField:
+		return ErrImmutableField
 	}
 	// Fallback matching for plain text messages
 	msg := strings.ToLower(e.Message)

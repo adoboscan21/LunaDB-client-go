@@ -137,6 +137,16 @@ func (e *HTTPError) Unwrap() error {
 		return client.ErrEndpointWaking
 	case client.ErrCodeFencedPrimary:
 		return client.ErrFencedPrimary
+	case client.ErrCodeInvalidUpdateOp:
+		return client.ErrInvalidUpdateOp
+	case client.ErrCodeInvalidUpdatePath:
+		return client.ErrInvalidUpdatePath
+	case client.ErrCodeTypeMismatch:
+		return client.ErrTypeMismatch
+	case client.ErrCodeNumericOverflow:
+		return client.ErrNumericOverflow
+	case client.ErrCodeImmutableField:
+		return client.ErrImmutableField
 	case "ERR_PAYLOAD_TOO_LARGE":
 		return client.ErrPayloadTooLarge
 	}
@@ -613,6 +623,64 @@ func (c *Client) CollectionItemUpdate(ctx context.Context, collection, key strin
 		}
 	}
 	return nil
+}
+
+// MutateResult describes the response from PATCH /v1/collections/{collection}/documents/{key} or op: "mutate".
+type MutateResult struct {
+	Matched   bool            `json:"matched"`
+	Modified  bool            `json:"modified"`
+	Upserted  bool            `json:"upserted"`
+	Exists    bool            `json:"exists"`
+	Key       string          `json:"key"`
+	CommitLSN uint64          `json:"commit_lsn,omitempty"`
+	RawValue  json.RawMessage `json:"value,omitempty"`
+}
+
+// CollectionItemMutate executes an atomic conditional in-place update or upsert via PATCH /v1/collections/{col}/documents/{key}.
+// When out != nil and a document is returned, it is decoded into out.
+func (c *Client) CollectionItemMutate(
+	ctx context.Context,
+	collection, key string,
+	update any,
+	opts *client.MutateOptions,
+	out any,
+) (*MutateResult, error) {
+	if strings.TrimSpace(collection) == "" {
+		return nil, errors.New("lunadb httpclient: collection is required")
+	}
+	if update == nil {
+		return nil, errors.New("lunadb httpclient: update payload is required")
+	}
+	body := map[string]any{
+		"update": update,
+	}
+	if opts != nil {
+		if len(opts.Condition) > 0 {
+			body["condition"] = opts.Condition
+		}
+		if opts.Upsert {
+			body["upsert"] = true
+		}
+		if opts.ReturnDocument != "" {
+			body["return_document"] = opts.ReturnDocument
+		}
+	}
+	path := "/v1/collections/" + url.PathEscape(collection) + "/documents"
+	if key != "" {
+		path += "/" + url.PathEscape(key)
+	}
+	var res MutateResult
+	if err := c.requestJSON(ctx, http.MethodPatch, path, body, true, &res); err != nil {
+		return nil, err
+	}
+	if out != nil && len(res.RawValue) > 0 && string(res.RawValue) != "null" {
+		dec := json.NewDecoder(bytes.NewReader(res.RawValue))
+		dec.UseNumber()
+		if err := dec.Decode(out); err != nil {
+			return nil, fmt.Errorf("lunadb httpclient: decode mutate value: %w", err)
+		}
+	}
+	return &res, nil
 }
 
 // CollectionItemDelete deletes key from collection.

@@ -63,6 +63,8 @@ const (
 	cmdTokenIssue          byte = 34
 	cmdAnalyze             byte = 35
 	cmdCompact             byte = 36
+	cmdReplStream          byte = 37
+	cmdCollectionItemMutate byte = 38
 )
 
 // Server ResponseStatus codes (1..6) matching LunaDB internal/protocol/protocol.go.
