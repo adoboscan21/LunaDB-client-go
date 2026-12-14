@@ -80,7 +80,7 @@ func handleMockHello(conn net.Conn) bool {
 	}
 	infoBytes, _ := bson.Marshal(bson.M{
 		"protocol_version": 2,
-		"server_version":   "2.1.0",
+		"server_version":   "3.0.0",
 		"role":             "primary",
 		"cluster_id":       "mock-cluster",
 		"term":             uint64(1),
@@ -90,7 +90,7 @@ func handleMockHello(conn net.Conn) bool {
 			"quota_errors", "timelines",
 		},
 	})
-	_ = mockWriteResp(conn, StatusOK, "OK: LunaDB v2.1.0 ready", infoBytes)
+	_ = mockWriteResp(conn, StatusOK, "OK: LunaDB v3.0.0 ready", infoBytes)
 	return true
 }
 
@@ -1327,7 +1327,7 @@ func TestLazyConnectMaxIdleTimeAndDeadSocketReadRecovery(t *testing.T) {
 	if got := connections.Load(); got != 1 {
 		t.Fatalf("expected 1 connection after first Get, got %d", got)
 	}
-	if info := c.ServerInfo(); info == nil || info.ServerVersion != "2.1.0" || info.Term != 1 {
+	if info := c.ServerInfo(); info == nil || info.ServerVersion != "3.0.0" || info.Term != 1 {
 		t.Fatalf("unexpected ServerInfo: %+v", info)
 	}
 

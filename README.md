@@ -1,6 +1,8 @@
-# LunaDB Official Go Client (`LunaDB-client-go/v2` — `v2.1.0`)
+# LunaDB Official Go Client (`LunaDB-client-go` — `v3.0.0`)
 
-The official Go connector for **LunaDB v2.1.0** (`package client`, module `github.com/adoboscan21/lunadb-client-go/v2`). Provides a thread-safe TLS 1.2+ connection pool, `lunadb://` connection URI parsing (`ParseURI` / `NewClientFromURI`), Serverless lifecycle options (`LazyConnect`, `MinPoolSize`, `MaxIdleTime`, `WakeRetryAttempts`, safe dead-socket read recovery), mandatory **Protocol v2.1** capability negotiation (`CmdHello`), typed structured error sentinels (`errors.Is` / `errors.As`), **MVCC Snapshot Isolation** transactions with automatic conflict retry (`RunInTx`), industrial v2 indexes, BSON schema validation, keyset cursor pagination, Fast-Auth HMAC-SHA256 session tokens, full `context.Context` cancellation, and zero-CGO portability across Linux and Windows.
+[![License: Apache 2.0](https://img.shields.io/badge/License-Apache%202.0-green.svg)](LICENSE)
+
+The official Go connector for **LunaDB v3.0.0** (`package client`, Go module path `github.com/adoboscan21/lunadb-client-go/v2` preserved for drop-in v2/v3 wire-protocol v2 compatibility). Provides both a thread-safe TLS 1.2+ binary protocol connection pool (`lunadb-client-go/v2`) and a stateless HTTP/2 Edge client (`lunadb-client-go/v2/httpclient`), `lunadb://` connection URI parsing (`ParseURI` / `NewClientFromURI`), Serverless lifecycle options (`LazyConnect`, `MinPoolSize`, `MaxIdleTime`, `WakeRetryAttempts`, safe dead-socket read recovery), mandatory **Protocol v2** capability negotiation (`CmdHello`), atomic in-place operators (`Update` builder & `CollectionItemMutate`), demand-driven **Change Streams (`Watch`)**, **BM25 Full-Text + HNSW Vector + RRF Hybrid Search**, causal read-after-write replica routing (`ReadSecondaryPreferred` + `SessionLSN()`), typed structured error sentinels (`errors.Is` / `errors.As`), **MVCC Snapshot Isolation** transactions (`RunInTx`), and zero-CGO portability across Linux and Windows.
 
 ---
 
@@ -524,3 +526,9 @@ go test -v -count=1 ./...
 # With Go race detector (requires CGO / GCC)
 go test -race -count=1 ./...
 ```
+
+---
+
+## 6. License
+
+Licensed under the **Apache License, Version 2.0** (`Copyright 2025-2026 Adonay Boscán`). See [LICENSE](LICENSE) for the full license text.

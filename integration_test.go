@@ -400,8 +400,8 @@ func TestIntegrationAgainstRealLunaDBServer(t *testing.T) {
 
 	// 6. Protocol v2.1 features: ServerInfo (with Term), IndexCreateEx (UNIQUE + Composite Covering), Schema, Analyze, Keyset Cursor, MVCC RunInTx, Token Auth, Compact
 	info := adminClient.ServerInfo()
-	if info == nil || info.ProtocolVersion != 2 || info.ServerVersion != "2.1.0" || info.Term < 1 {
-		t.Fatalf("expected Protocol v2.1 ServerInfo, got %+v", info)
+	if info == nil || info.ProtocolVersion != 2 || info.ServerVersion != "3.0.0" || info.Term < 1 {
+		t.Fatalf("expected Protocol v2 (ServerVersion=3.0.0) ServerInfo, got %+v", info)
 	}
 
 	if resp, err := adminClient.CollectionCreate("v2_users"); err != nil || !resp.OK() {
