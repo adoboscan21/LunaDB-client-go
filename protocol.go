@@ -63,8 +63,9 @@ const (
 	cmdTokenIssue           byte = 34
 	cmdAnalyze              byte = 35
 	cmdCompact              byte = 36
-	cmdCollectionItemMutate byte = 38
-	cmdWatch                byte = 39
+	cmdCollectionItemMutate  byte = 38
+	cmdWatch                 byte = 39
+	cmdCollectionItemGetMany byte = 40
 
 	// Watch server->client sub-frame kinds
 	watchFrameEvent     byte = 1
@@ -90,6 +91,7 @@ const (
 	MaxStringLen           uint32 = 32 * 1024 * 1024  // 32 MB
 	MaxBytesLen            uint32 = 64 * 1024 * 1024  // 64 MB
 	MaxDeleteKeysCount     uint32 = 100000            // 100k keys per DELETE_MANY
+	MaxMGetKeys            uint32 = 10000             // 10k keys per MGET
 	MaxTotalPayloadLen     int    = 160 * 1024 * 1024 // 160 MB total frame safety bound
 	preallocChunkCap       uint32 = 4096
 )
@@ -270,7 +272,15 @@ func (fb *frameBuilder) writeUint32(v uint32) error {
 }
 
 func (fb *frameBuilder) writeKeysSlice(keys []string) error {
-	count, err := checkUint32Limit(len(keys), MaxDeleteKeysCount, "delete keys count")
+	return fb.writeKeysSliceWithMax(keys, MaxDeleteKeysCount, "delete keys count")
+}
+
+func (fb *frameBuilder) writeMGetKeysSlice(keys []string) error {
+	return fb.writeKeysSliceWithMax(keys, MaxMGetKeys, "mget keys count")
+}
+
+func (fb *frameBuilder) writeKeysSliceWithMax(keys []string, maxCount uint32, label string) error {
+	count, err := checkUint32Limit(len(keys), maxCount, label)
 	if err != nil {
 		return err
 	}

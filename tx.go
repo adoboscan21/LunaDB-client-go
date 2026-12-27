@@ -195,6 +195,25 @@ func (t *Tx) CollectionItemGetContext(ctx context.Context, collectionName, key s
 	return &GetResult{CommandResponse: resp}, nil
 }
 
+// CollectionItemGetMany batch-fetches multiple items within the transaction (Read-Your-Own-Writes).
+func (t *Tx) CollectionItemGetMany(collectionName string, keys []string) (*MGetResult, error) {
+	return t.CollectionItemGetManyContext(context.Background(), collectionName, keys)
+}
+
+// CollectionItemGetManyContext batch-fetches multiple items within the transaction respecting ctx.
+func (t *Tx) CollectionItemGetManyContext(ctx context.Context, collectionName string, keys []string) (*MGetResult, error) {
+	resp, err := t.executeBuiltFrame(ctx, cmdCollectionItemGetMany, func(fb *frameBuilder) error {
+		if err := fb.writeString(collectionName); err != nil {
+			return err
+		}
+		return fb.writeMGetKeysSlice(keys)
+	})
+	if err != nil {
+		return nil, err
+	}
+	return decodeMGetResponse(resp)
+}
+
 // CollectionItemSet queues an insert inside the transaction.
 func (t *Tx) CollectionItemSet(collectionName, key string, value any) (*CommandResponse, error) {
 	return t.CollectionItemSetContext(context.Background(), collectionName, key, value)

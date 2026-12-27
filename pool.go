@@ -985,6 +985,7 @@ func isIdempotentReadCommand(cmd byte) bool {
 	case cmdCollectionList,
 		cmdCollectionIndexList,
 		cmdCollectionItemGet,
+		cmdCollectionItemGetMany,
 		cmdCollectionItemList,
 		cmdCollectionQuery,
 		cmdCollectionSchemaGet:

@@ -330,13 +330,13 @@ func (c *Client) SetReadPreference(pref client.ReadPreference) {
 }
 
 func isHTTPReadOperation(path string, body any) bool {
-	if path == "/v1/query" {
+	if path == "/v1/query" || (strings.HasPrefix(path, "/v1/collections/") && strings.HasSuffix(path, "/mget")) {
 		return true
 	}
 	if path == "/v1/rpc" {
 		if m, ok := body.(map[string]any); ok {
 			op, _ := m["op"].(string)
-			return op == "get" || op == "query"
+			return op == "get" || op == "mget" || op == "query"
 		}
 	}
 	return false
@@ -696,6 +696,58 @@ func (c *Client) CollectionItemGet(ctx context.Context, collection, key string, 
 		}
 	}
 	return true, nil
+}
+
+// HTTPMGetResult wraps the JSON response of POST /v1/collections/{col}/mget.
+type HTTPMGetResult struct {
+	Documents map[string]json.RawMessage `json:"documents"`
+	Missing   []string                   `json:"missing"`
+}
+
+// DecodeInto decodes the JSON document for key into dst, returning (false, nil) if key was missing.
+func (r *HTTPMGetResult) DecodeInto(key string, dst any) (bool, error) {
+	if r == nil || len(r.Documents) == 0 {
+		return false, nil
+	}
+	raw, ok := r.Documents[key]
+	if !ok || len(raw) == 0 || string(raw) == "null" {
+		return false, nil
+	}
+	if dst == nil {
+		return true, nil
+	}
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	if err := dec.Decode(dst); err != nil {
+		return false, fmt.Errorf("lunadb httpclient: decode mget document %q: %w", key, err)
+	}
+	return true, nil
+}
+
+// CollectionItemGetMany batch-fetches documents via POST /v1/collections/{collection}/mget respecting causal read headers.
+func (c *Client) CollectionItemGetMany(ctx context.Context, collection string, keys []string) (*HTTPMGetResult, error) {
+	if strings.TrimSpace(collection) == "" {
+		return nil, errors.New("lunadb httpclient: collection is required")
+	}
+	if uint32(len(keys)) > client.MaxMGetKeys {
+		return nil, fmt.Errorf("lunadb httpclient: keys count %d exceeds maximum %d", len(keys), client.MaxMGetKeys)
+	}
+	body := map[string]any{"keys": keys}
+	if keys == nil {
+		body["keys"] = []string{}
+	}
+	var res HTTPMGetResult
+	path := "/v1/collections/" + url.PathEscape(collection) + "/mget"
+	if err := c.requestJSON(ctx, http.MethodPost, path, body, true, &res); err != nil {
+		return nil, err
+	}
+	if res.Documents == nil {
+		res.Documents = map[string]json.RawMessage{}
+	}
+	if res.Missing == nil {
+		res.Missing = []string{}
+	}
+	return &res, nil
 }
 
 // CollectionItemSet inserts or overwrites a document and optionally decodes the stored value into out.

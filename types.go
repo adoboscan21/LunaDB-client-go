@@ -162,6 +162,67 @@ func (r *GetResult) Value(v any) error {
 	return r.BSON(v)
 }
 
+// MGetItem holds one matched document returned by CollectionItemGetMany.
+type MGetItem struct {
+	ID  string   `bson:"_id" json:"_id"`
+	Doc bson.Raw `bson:"doc" json:"doc"`
+}
+
+// MGetResult wraps the batch response of CmdCollectionItemGetMany (40).
+type MGetResult struct {
+	Items    []MGetItem
+	ByID     map[string]bson.Raw
+	Missing  []string
+	Response *CommandResponse
+}
+
+// DecodeInto unmarshals the document for key into dst, returning (false, nil) if key was missing.
+func (r *MGetResult) DecodeInto(key string, dst any) (bool, error) {
+	if r == nil || len(r.ByID) == 0 {
+		return false, nil
+	}
+	raw, ok := r.ByID[key]
+	if !ok || len(raw) == 0 {
+		return false, nil
+	}
+	return true, bson.Unmarshal(raw, dst)
+}
+
+func decodeMGetResponse(resp *CommandResponse) (*MGetResult, error) {
+	if resp == nil {
+		return nil, ErrProtocol
+	}
+	if !resp.OK() {
+		return nil, resp.Err()
+	}
+	var wire struct {
+		Results []MGetItem `bson:"results"`
+		Missing []string   `bson:"missing"`
+	}
+	if len(resp.RawData) > 0 {
+		if err := bson.Unmarshal(resp.RawData, &wire); err != nil {
+			return nil, err
+		}
+	}
+	byID := make(map[string]bson.Raw, len(wire.Results))
+	items := make([]MGetItem, len(wire.Results))
+	for i, it := range wire.Results {
+		cp := append(bson.Raw(nil), it.Doc...)
+		items[i] = MGetItem{ID: it.ID, Doc: cp}
+		byID[it.ID] = cp
+	}
+	missing := wire.Missing
+	if missing == nil {
+		missing = []string{}
+	}
+	return &MGetResult{
+		Items:    items,
+		ByID:     byID,
+		Missing:  missing,
+		Response: resp,
+	}, nil
+}
+
 // OrderByClause defines a sorting criterion for CollectionQuery.
 type OrderByClause struct {
 	Field     string `bson:"field" json:"field"`

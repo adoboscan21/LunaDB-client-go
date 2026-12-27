@@ -87,6 +87,12 @@ func TestHTTPClientParityWakeRetryAndAutoReauth(t *testing.T) {
 				"results":     []map[string]any{{"_id": "u1", "name": "Ada"}},
 				"next_cursor": "cur-2",
 			})
+		case "/v1/collections/items/mget":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"ok":        true,
+				"documents": map[string]any{"k1": map[string]any{"_id": "k1", "v": 42}},
+				"missing":   []string{"k2"},
+			})
 		case "/v1/rpc":
 			var body map[string]any
 			_ = json.NewDecoder(r.Body).Decode(&body)
@@ -190,6 +196,15 @@ func TestHTTPClientParityWakeRetryAndAutoReauth(t *testing.T) {
 	var httpErr *HTTPError
 	if !errors.As(err, &httpErr) || !httpErr.IsQuotaExceeded() {
 		t.Fatalf("expected *HTTPError.IsQuotaExceeded(), got %v", err)
+	}
+
+	mgetRes, mErr := hc.CollectionItemGetMany(ctx, "items", []string{"k1", "k2"})
+	if mErr != nil || len(mgetRes.Missing) != 1 || mgetRes.Missing[0] != "k2" {
+		t.Fatalf("CollectionItemGetMany failed: res=%+v err=%v", mgetRes, mErr)
+	}
+	var mgDoc map[string]any
+	if ok, dErr := mgetRes.DecodeInto("k1", &mgDoc); dErr != nil || !ok {
+		t.Fatalf("mget DecodeInto failed: ok=%v err=%v", ok, dErr)
 	}
 }
 

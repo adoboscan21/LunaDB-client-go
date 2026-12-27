@@ -237,6 +237,25 @@ func (c *Client) CollectionItemGetContext(ctx context.Context, collectionName, k
 	return &GetResult{CommandResponse: resp}, nil
 }
 
+// CollectionItemGetMany batch-fetches up to MaxMGetKeys documents over a single server snapshot.
+func (c *Client) CollectionItemGetMany(collectionName string, keys []string) (*MGetResult, error) {
+	return c.CollectionItemGetManyContext(context.Background(), collectionName, keys)
+}
+
+// CollectionItemGetManyContext batch-fetches multiple documents respecting ctx.
+func (c *Client) CollectionItemGetManyContext(ctx context.Context, collectionName string, keys []string) (*MGetResult, error) {
+	resp, err := c.executeBuiltFrame(ctx, cmdCollectionItemGetMany, func(fb *frameBuilder) error {
+		if err := fb.writeString(collectionName); err != nil {
+			return err
+		}
+		return fb.writeMGetKeysSlice(keys)
+	})
+	if err != nil {
+		return nil, err
+	}
+	return decodeMGetResponse(resp)
+}
+
 // CollectionItemDelete deletes a single document by key.
 func (c *Client) CollectionItemDelete(collectionName, key string) (*CommandResponse, error) {
 	return c.CollectionItemDeleteContext(context.Background(), collectionName, key)

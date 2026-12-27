@@ -1708,3 +1708,72 @@ func TestPhase0_SetUnwrapsEnvelopeAndTxCollectionQuery(t *testing.T) {
 		t.Fatalf("expected SessionLSN=322 after commit, got %d", c.SessionLSN())
 	}
 }
+
+func TestPhase1_MGetClientAndTx(t *testing.T) {
+	srv := startMockTLSServer(t, "127.0.0.1:0", func(conn net.Conn, cmd byte) bool {
+		switch cmd {
+		case cmdAuthenticate:
+			return handleMockAuth(conn, "admin", "adminpass")
+		case cmdCollectionItemGetMany:
+			_, _ = mockReadString(conn)
+			var cnt uint32
+			if err := binary.Read(conn, byteOrder, &cnt); err != nil {
+				return false
+			}
+			for i := uint32(0); i < cnt; i++ {
+				if _, err := mockReadString(conn); err != nil {
+					return false
+				}
+			}
+			d1, _ := bson.Marshal(bson.M{"_id": "k1", "v": int64(10)})
+			resp, _ := bson.Marshal(bson.M{
+				"results": []bson.M{{"_id": "k1", "doc": bson.Raw(d1)}},
+				"missing": []string{"k2"},
+			})
+			_ = mockWriteResp(conn, StatusOK, "OK", resp)
+			return true
+		case cmdBeginEx:
+			_, _ = mockReadBytes(conn)
+			_ = mockWriteResp(conn, StatusOK, "OK", []byte("tx-mget"))
+			return true
+		case cmdCommit:
+			_ = mockWriteResp(conn, StatusOK, "OK", nil)
+			return true
+		default:
+			return false
+		}
+	})
+
+	c := NewClient(ClientOptions{
+		Host:          srv.host,
+		Port:          srv.port,
+		Username:      "admin",
+		Password:      "adminpass",
+		ServerCertPEM: srv.certPEM,
+		PoolSize:      2,
+	})
+	if err := c.Connect(); err != nil {
+		t.Fatalf("Connect: %v", err)
+	}
+	defer c.Close()
+
+	res, err := c.CollectionItemGetMany("items", []string{"k1", "k2"})
+	if err != nil {
+		t.Fatalf("CollectionItemGetMany: %v", err)
+	}
+	var doc bson.M
+	ok, err := res.DecodeInto("k1", &doc)
+	if err != nil || !ok || doc["v"] != int64(10) || len(res.Missing) != 1 || res.Missing[0] != "k2" {
+		t.Fatalf("unexpected mget result: ok=%v doc=%+v missing=%v err=%v", ok, doc, res.Missing, err)
+	}
+
+	tx, err := c.Begin()
+	if err != nil {
+		t.Fatalf("Begin: %v", err)
+	}
+	txRes, err := tx.CollectionItemGetMany("items", []string{"k1", "k2"})
+	if err != nil || len(txRes.Items) != 1 || len(txRes.Missing) != 1 {
+		t.Fatalf("unexpected tx mget result: %+v err=%v", txRes, err)
+	}
+	_, _ = tx.Commit()
+}
