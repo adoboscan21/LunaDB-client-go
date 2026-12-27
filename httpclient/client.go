@@ -330,7 +330,7 @@ func (c *Client) SetReadPreference(pref client.ReadPreference) {
 }
 
 func isHTTPReadOperation(path string, body any) bool {
-	if path == "/v1/query" || (strings.HasPrefix(path, "/v1/collections/") && strings.HasSuffix(path, "/mget")) {
+	if path == "/v1/query" || (strings.HasPrefix(path, "/v1/collections/") && (strings.HasSuffix(path, "/mget") || (strings.Contains(path, "/rollups/") && strings.HasSuffix(path, "/query")))) {
 		return true
 	}
 	if path == "/v1/rpc" {
@@ -925,6 +925,77 @@ func (c *Client) CollectionQueryPage(ctx context.Context, collection string, que
 func (c *Client) CollectionQuery(ctx context.Context, collection string, query any, out any) error {
 	_, err := c.CollectionQueryPage(ctx, collection, query, out)
 	return err
+}
+
+// RollupCreate creates a native incremental rollup via POST /v1/collections/{col}/rollups.
+func (c *Client) RollupCreate(ctx context.Context, collection string, spec client.RollupSpec) (*client.RollupSpec, error) {
+	if strings.TrimSpace(collection) == "" {
+		return nil, errors.New("lunadb httpclient: collection is required")
+	}
+	var res struct {
+		Rollup client.RollupSpec `json:"rollup"`
+	}
+	path := "/v1/collections/" + url.PathEscape(collection) + "/rollups"
+	if err := c.requestJSON(ctx, http.MethodPost, path, spec, true, &res); err != nil {
+		return nil, err
+	}
+	return &res.Rollup, nil
+}
+
+// RollupList lists all rollups on collection via GET /v1/collections/{col}/rollups.
+func (c *Client) RollupList(ctx context.Context, collection string) ([]client.RollupSpec, error) {
+	if strings.TrimSpace(collection) == "" {
+		return nil, errors.New("lunadb httpclient: collection is required")
+	}
+	var res struct {
+		Rollups []client.RollupSpec `json:"rollups"`
+	}
+	path := "/v1/collections/" + url.PathEscape(collection) + "/rollups"
+	if err := c.requestJSON(ctx, http.MethodGet, path, nil, true, &res); err != nil {
+		return nil, err
+	}
+	if res.Rollups == nil {
+		return []client.RollupSpec{}, nil
+	}
+	return res.Rollups, nil
+}
+
+// RollupDelete deletes a rollup via DELETE /v1/collections/{col}/rollups/{name}.
+func (c *Client) RollupDelete(ctx context.Context, collection, rollupName string) error {
+	if strings.TrimSpace(collection) == "" {
+		return errors.New("lunadb httpclient: collection is required")
+	}
+	if strings.TrimSpace(rollupName) == "" {
+		return errors.New("lunadb httpclient: rollup name is required")
+	}
+	path := "/v1/collections/" + url.PathEscape(collection) + "/rollups/" + url.PathEscape(rollupName)
+	return c.requestJSON(ctx, http.MethodDelete, path, nil, true, nil)
+}
+
+// RollupQuery queries a materialized rollup via POST /v1/collections/{col}/rollups/{name}/query
+// and decodes results into out (when non-nil). Causal ReadOptions / SessionLSN headers are propagated automatically.
+func (c *Client) RollupQuery(ctx context.Context, collection, rollupName string, req client.RollupQueryRequest, out any) error {
+	if strings.TrimSpace(collection) == "" {
+		return errors.New("lunadb httpclient: collection is required")
+	}
+	if strings.TrimSpace(rollupName) == "" {
+		return errors.New("lunadb httpclient: rollup name is required")
+	}
+	var res struct {
+		Results json.RawMessage `json:"results"`
+	}
+	path := "/v1/collections/" + url.PathEscape(collection) + "/rollups/" + url.PathEscape(rollupName) + "/query"
+	if err := c.requestJSON(ctx, http.MethodPost, path, req, true, &res); err != nil {
+		return err
+	}
+	if out != nil && len(res.Results) > 0 {
+		dec := json.NewDecoder(bytes.NewReader(res.Results))
+		dec.UseNumber()
+		if err := dec.Decode(out); err != nil {
+			return fmt.Errorf("lunadb httpclient: decode rollup query results: %w", err)
+		}
+	}
+	return nil
 }
 
 // CollectionIndexCreateEx creates an extended v2 index via POST /v1/rpc (op: index_create_ex).

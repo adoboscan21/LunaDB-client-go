@@ -618,3 +618,38 @@ type ChangeEvent struct {
 	FullDocument      map[string]any     `bson:"full_document,omitempty" json:"full_document,omitempty"`
 	UpdateDescription *UpdateDescription `bson:"update_description,omitempty" json:"update_description,omitempty"`
 }
+
+// =========================================================================
+// NATIVE INCREMENTAL ROLLUPS (v3.2+, NSRollup = 0x08)
+// =========================================================================
+
+// RollupMetricSpec defines one aggregated metric inside a native incremental rollup.
+type RollupMetricSpec struct {
+	Alias string `bson:"alias" json:"alias"`
+	Func  string `bson:"func" json:"func"`   // "count" | "sum" | "avg" | "min" | "max"
+	Field string `bson:"field" json:"field"` // "*" (for count) or dot-delimited field path
+}
+
+// RollupSpec defines a synchronous ACID materialized rollup stored in NSRollup (0x08).
+type RollupSpec struct {
+	ID                  uint32             `bson:"id,omitempty" json:"id,omitempty"`
+	Name                string             `bson:"name" json:"name"`
+	GroupBy             []string           `bson:"group_by,omitempty" json:"group_by,omitempty"`
+	Metrics             []RollupMetricSpec `bson:"metrics" json:"metrics"`
+	PartialFilter       map[string]any     `bson:"partial_filter,omitempty" json:"partial_filter,omitempty"`
+	SupportIndexIDs     map[string]uint32  `bson:"support_index_ids,omitempty" json:"support_index_ids,omitempty"`
+	OwnedSupportIndexes []string           `bson:"owned_support_indexes,omitempty" json:"owned_support_indexes,omitempty"`
+	State               string             `bson:"state,omitempty" json:"state,omitempty"` // "building" | "ready"
+	CreatedAt           time.Time          `bson:"created_at,omitempty" json:"created_at,omitempty"`
+}
+
+// RollupQueryRequest configures post-filtering, HAVING, ordering, pagination, and causal reads over a rollup.
+type RollupQueryRequest struct {
+	Filter         map[string]any  `bson:"filter,omitempty" json:"filter,omitempty"`
+	Having         map[string]any  `bson:"having,omitempty" json:"having,omitempty"`
+	OrderBy        []OrderByClause `bson:"order_by,omitempty" json:"order_by,omitempty"`
+	Limit          *int            `bson:"limit,omitempty" json:"limit,omitempty"`
+	Offset         int             `bson:"offset,omitempty" json:"offset,omitempty"`
+	MinLSN         uint64          `bson:"min_lsn,omitempty" json:"min_lsn,omitempty"`
+	ReadPreference string          `bson:"read_preference,omitempty" json:"read_preference,omitempty"`
+}

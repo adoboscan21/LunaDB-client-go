@@ -66,6 +66,10 @@ const (
 	cmdCollectionItemMutate  byte = 38
 	cmdWatch                 byte = 39
 	cmdCollectionItemGetMany byte = 40
+	cmdRollupCreate          byte = 41
+	cmdRollupList            byte = 42
+	cmdRollupDelete          byte = 43
+	cmdRollupQuery           byte = 44
 
 	// Watch server->client sub-frame kinds
 	watchFrameEvent     byte = 1

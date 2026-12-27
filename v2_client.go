@@ -463,3 +463,134 @@ func sleepBackoff(ctx context.Context, base time.Duration, attempt int) error {
 		return ctx.Err()
 	}
 }
+
+// RollupCreate creates a synchronous ACID incremental rollup (CmdRollupCreate = 41).
+func (c *Client) RollupCreate(collectionName string, spec RollupSpec) (*RollupSpec, error) {
+	return c.RollupCreateContext(context.Background(), collectionName, spec)
+}
+
+func (c *Client) RollupCreateContext(ctx context.Context, collectionName string, spec RollupSpec) (*RollupSpec, error) {
+	if collectionName == "" {
+		return nil, fmt.Errorf("collection name cannot be empty")
+	}
+	specBytes, err := bson.Marshal(spec)
+	if err != nil {
+		return nil, fmt.Errorf("failed to marshal RollupSpec: %w", err)
+	}
+	resp, err := c.executeBuiltFrame(ctx, cmdRollupCreate, func(fb *frameBuilder) error {
+		if err := fb.writeString(collectionName); err != nil {
+			return err
+		}
+		return fb.writeBytes(specBytes)
+	})
+	if err != nil {
+		return nil, err
+	}
+	if !resp.OK() {
+		return nil, resp.Err()
+	}
+	var created RollupSpec
+	if len(resp.RawData) > 0 {
+		if err := bson.Unmarshal(resp.RawData, &created); err != nil {
+			return nil, fmt.Errorf("failed to unmarshal RollupSpec response: %w", err)
+		}
+	}
+	return &created, nil
+}
+
+// RollupList lists all rollups defined on a collection (CmdRollupList = 42).
+func (c *Client) RollupList(collectionName string) ([]RollupSpec, error) {
+	return c.RollupListContext(context.Background(), collectionName)
+}
+
+func (c *Client) RollupListContext(ctx context.Context, collectionName string) ([]RollupSpec, error) {
+	if collectionName == "" {
+		return nil, fmt.Errorf("collection name cannot be empty")
+	}
+	resp, err := c.executeBuiltFrame(ctx, cmdRollupList, func(fb *frameBuilder) error {
+		return fb.writeString(collectionName)
+	})
+	if err != nil {
+		return nil, err
+	}
+	if !resp.OK() {
+		return nil, resp.Err()
+	}
+	var env struct {
+		Rollups []RollupSpec `bson:"rollups"`
+	}
+	if len(resp.RawData) > 0 {
+		if err := bson.Unmarshal(resp.RawData, &env); err != nil {
+			return nil, fmt.Errorf("failed to unmarshal rollup list: %w", err)
+		}
+	}
+	if env.Rollups == nil {
+		return []RollupSpec{}, nil
+	}
+	return env.Rollups, nil
+}
+
+// RollupDelete deletes a rollup and any owned MIN/MAX support indexes (CmdRollupDelete = 43).
+func (c *Client) RollupDelete(collectionName, rollupName string) (*CommandResponse, error) {
+	return c.RollupDeleteContext(context.Background(), collectionName, rollupName)
+}
+
+func (c *Client) RollupDeleteContext(ctx context.Context, collectionName, rollupName string) (*CommandResponse, error) {
+	if collectionName == "" {
+		return nil, fmt.Errorf("collection name cannot be empty")
+	}
+	if rollupName == "" {
+		return nil, fmt.Errorf("rollup name cannot be empty")
+	}
+	return c.executeBuiltFrame(ctx, cmdRollupDelete, func(fb *frameBuilder) error {
+		if err := fb.writeString(collectionName); err != nil {
+			return err
+		}
+		return fb.writeString(rollupName)
+	})
+}
+
+// RollupQuery queries a materialized rollup (CmdRollupQuery = 44).
+func (c *Client) RollupQuery(collectionName, rollupName string, req RollupQueryRequest) ([]map[string]any, error) {
+	return c.RollupQueryContext(context.Background(), collectionName, rollupName, req)
+}
+
+func (c *Client) RollupQueryContext(ctx context.Context, collectionName, rollupName string, req RollupQueryRequest) ([]map[string]any, error) {
+	if collectionName == "" {
+		return nil, fmt.Errorf("collection name cannot be empty")
+	}
+	if rollupName == "" {
+		return nil, fmt.Errorf("rollup name cannot be empty")
+	}
+	qBytes, err := bson.Marshal(req)
+	if err != nil {
+		return nil, fmt.Errorf("failed to marshal RollupQueryRequest: %w", err)
+	}
+	resp, err := c.executeBuiltFrame(ctx, cmdRollupQuery, func(fb *frameBuilder) error {
+		if err := fb.writeString(collectionName); err != nil {
+			return err
+		}
+		if err := fb.writeString(rollupName); err != nil {
+			return err
+		}
+		return fb.writeBytes(qBytes)
+	})
+	if err != nil {
+		return nil, err
+	}
+	if !resp.OK() {
+		return nil, resp.Err()
+	}
+	var env struct {
+		Results []map[string]any `bson:"results"`
+	}
+	if len(resp.RawData) > 0 {
+		if err := bson.Unmarshal(resp.RawData, &env); err != nil {
+			return nil, fmt.Errorf("failed to unmarshal rollup query results: %w", err)
+		}
+	}
+	if env.Results == nil {
+		return []map[string]any{}, nil
+	}
+	return env.Results, nil
+}
