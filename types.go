@@ -651,5 +651,5 @@ type RollupQueryRequest struct {
 	Limit          *int            `bson:"limit,omitempty" json:"limit,omitempty"`
 	Offset         int             `bson:"offset,omitempty" json:"offset,omitempty"`
 	MinLSN         uint64          `bson:"min_lsn,omitempty" json:"min_lsn,omitempty"`
-	ReadPreference string          `bson:"read_preference,omitempty" json:"read_preference,omitempty"`
+	ReadPreference ReadPreference  `bson:"read_preference,omitempty" json:"read_preference,omitempty"`
 }

@@ -1,8 +1,8 @@
-# LunaDB Official Go Client (`LunaDB-client-go` — `v3.0.0`)
+# LunaDB Official Go Client (`LunaDB-client-go` — `v3.2.0`)
 
 [![License: Apache 2.0](https://img.shields.io/badge/License-Apache%202.0-green.svg)](LICENSE)
 
-The official Go connector for **LunaDB v3.0.0** (`package client`, Go module path `github.com/adoboscan21/lunadb-client-go/v2` preserved for drop-in v2/v3 wire-protocol v2 compatibility). Provides both a thread-safe TLS 1.2+ binary protocol connection pool (`lunadb-client-go/v2`) and a stateless HTTP/2 Edge client (`lunadb-client-go/v2/httpclient`), `lunadb://` connection URI parsing (`ParseURI` / `NewClientFromURI`), Serverless lifecycle options (`LazyConnect`, `MinPoolSize`, `MaxIdleTime`, `WakeRetryAttempts`, safe dead-socket read recovery), mandatory **Protocol v2** capability negotiation (`CmdHello`), atomic in-place operators (`Update` builder & `CollectionItemMutate`), demand-driven **Change Streams (`Watch`)**, **BM25 Full-Text + HNSW Vector + RRF Hybrid Search**, causal read-after-write replica routing (`ReadSecondaryPreferred` + `SessionLSN()`), typed structured error sentinels (`errors.Is` / `errors.As`), **MVCC Snapshot Isolation** transactions (`RunInTx`), and zero-CGO portability across Linux and Windows.
+The official Go connector for **LunaDB v3.2.0** (`package client`, Go module path `github.com/adoboscan21/lunadb-client-go/v3`). Provides both a thread-safe TLS 1.2+ binary protocol connection pool (`lunadb-client-go/v3`) and a stateless HTTP/2 Edge client (`lunadb-client-go/v3/httpclient`), `lunadb://` connection URI parsing (`ParseURI` / `NewClientFromURI`), Serverless lifecycle options (`LazyConnect`, `MinPoolSize`, `MaxIdleTime`, `WakeRetryAttempts`, safe dead-socket read recovery), mandatory **Protocol v3** capability negotiation (`CmdHello`), atomic in-place operators (`Update` builder & `CollectionItemMutate`), `MGET`, native **Rollups**, demand-driven **Change Streams (`Watch`)**, **BM25 Full-Text + HNSW Vector + RRF Hybrid Search**, causal read-after-write replica routing (`ReadSecondaryPreferred` + `SessionLSN()`), typed structured error sentinels (`errors.Is` / `errors.As`), **MVCC Snapshot Isolation** transactions (`RunInTx`), and zero-CGO portability across Linux and Windows.
 
 ---
 
@@ -27,12 +27,12 @@ The official Go connector for **LunaDB v3.0.0** (`package client`, Go module pat
 - **Go 1.24.4+** (`CGO_ENABLED=0` compatible on Linux, macOS, and Windows)
 
 ```bash
-go get github.com/adoboscan21/lunadb-client-go/v2@latest
+go get github.com/adoboscan21/lunadb-client-go/v3@latest
 ```
 
 ```go
 import (
-    lunadb "github.com/adoboscan21/lunadb-client-go/v2"
+    lunadb "github.com/adoboscan21/lunadb-client-go/v3"
     "go.mongodb.org/mongo-driver/bson"
     "go.mongodb.org/mongo-driver/bson/primitive"
 )
@@ -95,7 +95,7 @@ import (
     "log"
     "time"
 
-    lunadb "github.com/adoboscan21/lunadb-client-go/v2"
+    lunadb "github.com/adoboscan21/lunadb-client-go/v3"
 )
 
 func main() {

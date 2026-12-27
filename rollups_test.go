@@ -125,7 +125,7 @@ func TestRollupsL4WireOpcodes41To44(t *testing.T) {
 		Having:         map[string]any{"cnt": map[string]any{"$gte": 10}},
 		OrderBy:        []OrderByClause{{Field: "total", Direction: "desc"}},
 		Limit:          &lim,
-		ReadPreference: string(ReadSecondaryPreferred),
+		ReadPreference: ReadSecondaryPreferred,
 		MinLSN:         99,
 	})
 	if err != nil {

@@ -1825,3 +1825,79 @@ func TestLookupClause_2LevelNestedRoundTrip_BSONAndJSON(t *testing.T) {
 		t.Fatalf("JSON round-trip mismatch: %+v", gotJSON)
 	}
 }
+
+func TestRollupQuery_CausalReadPreferenceAndMinLSN(t *testing.T) {
+	var captured RollupQueryRequest
+	var sawCaps []string
+	srv := startMockTLSServer(t, "127.0.0.1:0", func(conn net.Conn, cmd byte) bool {
+		switch cmd {
+		case cmdHello:
+			raw, err := mockReadBytes(conn)
+			if err == nil {
+				var hello map[string]any
+				_ = bson.Unmarshal(raw, &hello)
+				if arr, ok := hello["capabilities"].(bson.A); ok {
+					for _, e := range arr {
+						if s, ok := e.(string); ok {
+							sawCaps = append(sawCaps, s)
+						}
+					}
+				}
+			}
+			srvHello, _ := bson.Marshal(ServerInfo{ProtocolVersion: 3, ServerVersion: "3.2.0", Role: "primary", Term: 1})
+			_ = mockWriteResp(conn, StatusOK, "OK", srvHello)
+			return true
+		case cmdAuthenticate:
+			_, _ = mockReadString(conn)
+			_, _ = mockReadString(conn)
+			_ = mockWriteResp(conn, StatusOK, "OK", nil)
+			return true
+		case cmdRollupQuery:
+			_, _ = mockReadString(conn)
+			_, _ = mockReadString(conn)
+			raw, _ := mockReadBytes(conn)
+			_ = bson.Unmarshal(raw, &captured)
+			out, _ := bson.Marshal(bson.M{"results": bson.A{bson.M{"day": "2026-12-27", "cnt": int64(3)}}})
+			_ = mockWriteResp(conn, StatusOK, "OK", out)
+			return true
+		default:
+			return false
+		}
+	})
+	srv.rawHello = true
+
+	c := NewClient(ClientOptions{
+		Host:           srv.host,
+		Port:           srv.port,
+		Username:       "admin",
+		Password:       "adminpass",
+		ServerCertPEM:  srv.certPEM,
+		PoolSize:       1,
+		ReadPreference: ReadSecondaryPreferred,
+	})
+	if err := c.Connect(); err != nil {
+		t.Fatalf("Connect: %v", err)
+	}
+	defer c.Close()
+	c.ObserveLSN(77)
+
+	rows, err := c.RollupQuery("sales", "rev_by_day", RollupQueryRequest{})
+	if err != nil || len(rows) != 1 {
+		t.Fatalf("RollupQuery failed: rows=%v err=%v", rows, err)
+	}
+	if captured.ReadPreference != ReadSecondaryPreferred || captured.MinLSN != 77 {
+		t.Fatalf("expected causal ReadSecondaryPreferred + MinLSN=77, got %+v", captured)
+	}
+	hasMGet, hasRollups := false, false
+	for _, capName := range sawCaps {
+		if capName == "mget" {
+			hasMGet = true
+		}
+		if capName == "rollups" {
+			hasRollups = true
+		}
+	}
+	if !hasMGet || !hasRollups {
+		t.Fatalf("expected CmdHello capabilities to include mget and rollups, got %v", sawCaps)
+	}
+}

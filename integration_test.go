@@ -195,8 +195,8 @@ func TestIntegrationAgainstRealLunaDBServer(t *testing.T) {
 	}
 
 	updManyResp, err := adminClient.CollectionItemUpdateMany("orders", []any{
-		UpdateManyItem{ID: "ord-2", Patch: bson.M{"amount": 300}},
-		UpdateManyItem{ID: "ord-missing", Patch: bson.M{"amount": 1}},
+		UpdateManyItem{ID: "ord-2", Patch: bson.M{"$set": bson.M{"amount": 300}}},
+		UpdateManyItem{ID: "ord-missing", Patch: bson.M{"$set": bson.M{"amount": 1}}},
 	})
 	if err != nil || !updManyResp.OK() {
 		t.Fatalf("UpdateMany failed: resp=%v err=%v", updManyResp, err)
@@ -293,7 +293,7 @@ func TestIntegrationAgainstRealLunaDBServer(t *testing.T) {
 	if resp, err := txRB.CollectionItemSet("orders", "ord-rb", bson.M{"amount": 1}); err != nil || !resp.OK() {
 		t.Fatalf("TxRB Set failed: resp=%v err=%v", resp, err)
 	}
-	if resp, err := txRB.CollectionItemUpdate("orders", "ord-rb", bson.M{"amount": 2}); err != nil || !resp.OK() {
+	if resp, err := txRB.CollectionItemUpdate("orders", "ord-rb", bson.M{"$set": bson.M{"amount": 2}}); err != nil || !resp.OK() {
 		t.Fatalf("TxRB Update failed: resp=%v err=%v", resp, err)
 	}
 	if resp, err := txRB.Rollback(); err != nil || !resp.OK() {
@@ -304,13 +304,13 @@ func TestIntegrationAgainstRealLunaDBServer(t *testing.T) {
 	}
 
 	// Stateless Update, UpdateWhere, DeleteWhere, Delete, DeleteMany
-	if resp, err := adminClient.CollectionItemUpdate("orders", "ord-1", bson.M{"amount": 111}); err != nil || !resp.OK() {
+	if resp, err := adminClient.CollectionItemUpdate("orders", "ord-1", bson.M{"$set": bson.M{"amount": 111}}); err != nil || !resp.OK() {
 		t.Fatalf("Update ord-1 failed: resp=%v err=%v", resp, err)
 	}
 	if resp, err := adminClient.CollectionUpdateWhere(
 		"orders",
 		Query{Filter: map[string]any{"field": "status", "op": "=", "value": "pending"}},
-		bson.M{"status": "processed"},
+		bson.M{"$set": bson.M{"status": "processed"}},
 	); err != nil || !resp.OK() {
 		t.Fatalf("UpdateWhere failed: resp=%v err=%v", resp, err)
 	}
@@ -400,8 +400,8 @@ func TestIntegrationAgainstRealLunaDBServer(t *testing.T) {
 
 	// 6. Protocol v2.1 features: ServerInfo (with Term), IndexCreateEx (UNIQUE + Composite Covering), Schema, Analyze, Keyset Cursor, MVCC RunInTx, Token Auth, Compact
 	info := adminClient.ServerInfo()
-	if info == nil || info.ProtocolVersion != 2 || info.ServerVersion != "3.2.0" || info.Term < 1 {
-		t.Fatalf("expected Protocol v2 (ServerVersion=3.2.0) ServerInfo, got %+v", info)
+	if info == nil || info.ProtocolVersion != 3 || info.ServerVersion != "3.2.0" || info.Term < 1 {
+		t.Fatalf("expected Protocol v3 (ServerVersion=3.2.0) ServerInfo, got %+v", info)
 	}
 
 	if resp, err := adminClient.CollectionCreate("v2_users"); err != nil || !resp.OK() {
@@ -517,7 +517,7 @@ func TestIntegrationAgainstRealLunaDBServer(t *testing.T) {
 					return err
 				}
 				next := cur["score"].(int64) + 1
-				uResp, uErr := tx.CollectionItemUpdate("v2_users", "counter", bson.M{"score": next})
+				uResp, uErr := tx.CollectionItemUpdate("v2_users", "counter", bson.M{"$set": bson.M{"score": next}})
 				if uErr != nil {
 					return uErr
 				}

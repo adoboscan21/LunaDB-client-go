@@ -562,6 +562,14 @@ func (c *Client) RollupQueryContext(ctx context.Context, collectionName, rollupN
 	if rollupName == "" {
 		return nil, fmt.Errorf("rollup name cannot be empty")
 	}
+	if req.ReadPreference == "" && c != nil && c.readPreference != "" && c.readPreference != ReadPrimary {
+		req.ReadPreference = c.readPreference
+	}
+	if req.ReadPreference == ReadSecondaryPreferred && req.MinLSN == 0 && c != nil {
+		if lsn := c.SessionLSN(); lsn > 0 {
+			req.MinLSN = lsn
+		}
+	}
 	qBytes, err := bson.Marshal(req)
 	if err != nil {
 		return nil, fmt.Errorf("failed to marshal RollupQueryRequest: %w", err)
