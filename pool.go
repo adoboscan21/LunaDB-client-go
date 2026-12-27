@@ -583,7 +583,7 @@ func (c *Client) performHello(ctx context.Context, cw *connWrapper, database str
 	helloDoc := bson.M{
 		"protocol_version": 3,
 		"client_name":      "LunaDB-client-go",
-		"client_version":   "3.0.0",
+		"client_version":   "3.2.0",
 		"capabilities": []string{
 			"structured_errors", "index_v2", "schema", "tx_options",
 			"auth_token", "cursor", "analyze", "compact",
