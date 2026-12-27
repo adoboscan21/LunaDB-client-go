@@ -79,8 +79,8 @@ func handleMockHello(conn net.Conn) bool {
 		return false
 	}
 	infoBytes, _ := bson.Marshal(bson.M{
-		"protocol_version": 2,
-		"server_version":   "3.0.0",
+		"protocol_version": 3,
+		"server_version":   "3.2.0",
 		"role":             "primary",
 		"cluster_id":       "mock-cluster",
 		"term":             uint64(1),
@@ -90,7 +90,7 @@ func handleMockHello(conn net.Conn) bool {
 			"quota_errors", "timelines",
 		},
 	})
-	_ = mockWriteResp(conn, StatusOK, "OK: LunaDB v3.0.0 ready", infoBytes)
+	_ = mockWriteResp(conn, StatusOK, "OK: LunaDB v3.2.0 ready", infoBytes)
 	return true
 }
 
@@ -207,7 +207,10 @@ func TestTxTransportFailureNoStackOverflowAndNoPoolDeadlock(t *testing.T) {
 		switch cmd {
 		case cmdAuthenticate:
 			return handleMockAuth(conn, "admin", "adminpass")
-		case cmdBegin:
+		case cmdBeginEx:
+			if _, err := mockReadBytes(conn); err != nil {
+				return false
+			}
 			_ = mockWriteResp(conn, StatusOK, "OK: tx", []byte("tx-1"))
 			return true
 		case cmdCollectionItemSet:
@@ -219,7 +222,8 @@ func TestTxTransportFailureNoStackOverflowAndNoPoolDeadlock(t *testing.T) {
 				return false
 			}
 			doc, _ := bson.Marshal(bson.M{"_id": "k1"})
-			_ = mockWriteResp(conn, StatusOK, "OK", doc)
+			env, _ := bson.Marshal(bson.M{"document": bson.Raw(doc)})
+			_ = mockWriteResp(conn, StatusOK, "OK", env)
 			return true
 		case cmdCommit:
 			_ = mockWriteResp(conn, StatusOK, "OK: committed", nil)
@@ -289,10 +293,13 @@ func TestTxCommitTransportDropNoDoubleReleaseAndLogicalErrorKeepsTxOpen(t *testi
 		switch cmd {
 		case cmdAuthenticate:
 			return handleMockAuth(conn, "admin", "adminpass")
-		case cmdBegin:
+		case cmdBeginEx:
+			if _, err := mockReadBytes(conn); err != nil {
+				return false
+			}
 			_ = mockWriteResp(conn, StatusOK, "OK", []byte("tx-sym"))
 			return true
-		case cmdCollectionItemUpdate:
+		case cmdCollectionItemMutate:
 			_, _ = mockReadString(conn)
 			_, _ = mockReadString(conn)
 			_, _ = mockReadBytes(conn)
@@ -377,7 +384,10 @@ func TestBeginErrorMessageIncludesServerErrorAndNoUnsafeRetries(t *testing.T) {
 		switch cmd {
 		case cmdAuthenticate:
 			return handleMockAuth(conn, "admin", "adminpass")
-		case cmdBegin:
+		case cmdBeginEx:
+			if _, err := mockReadBytes(conn); err != nil {
+				return false
+			}
 			_ = mockWriteResp(conn, StatusError, "ERROR: tx rejected", nil)
 			return true
 		case cmdCollectionItemSet:
@@ -487,7 +497,10 @@ func TestTxConcurrentOperationsSerializedAndContextCancellation(t *testing.T) {
 		switch cmd {
 		case cmdAuthenticate:
 			return handleMockAuth(conn, "admin", "adminpass")
-		case cmdBegin:
+		case cmdBeginEx:
+			if _, err := mockReadBytes(conn); err != nil {
+				return false
+			}
 			_ = mockWriteResp(conn, StatusOK, "OK", []byte("tx-conc"))
 			return true
 		case cmdCollectionItemSet:
@@ -498,7 +511,8 @@ func TestTxConcurrentOperationsSerializedAndContextCancellation(t *testing.T) {
 				time.Sleep(500 * time.Millisecond)
 			}
 			doc, _ := bson.Marshal(bson.M{"_id": key})
-			_ = mockWriteResp(conn, StatusOK, "OK", doc)
+			env, _ := bson.Marshal(bson.M{"document": bson.Raw(doc)})
+			_ = mockWriteResp(conn, StatusOK, "OK", env)
 			return true
 		case cmdCommit:
 			_ = mockWriteResp(conn, StatusOK, "OK", nil)
@@ -1327,7 +1341,7 @@ func TestLazyConnectMaxIdleTimeAndDeadSocketReadRecovery(t *testing.T) {
 	if got := connections.Load(); got != 1 {
 		t.Fatalf("expected 1 connection after first Get, got %d", got)
 	}
-	if info := c.ServerInfo(); info == nil || info.ServerVersion != "3.0.0" || info.Term != 1 {
+	if info := c.ServerInfo(); info == nil || info.ServerVersion != "3.2.0" || info.Term != 1 {
 		t.Fatalf("unexpected ServerInfo: %+v", info)
 	}
 
@@ -1405,8 +1419,8 @@ func TestEndpointWakingRetryAndV21StructuredErrors(t *testing.T) {
 							return
 						}
 						infoBytes, _ := bson.Marshal(bson.M{
-							"protocol_version": 2,
-							"server_version":   "2.1.0",
+							"protocol_version": 3,
+							"server_version":   "3.2.0",
 							"role":             "primary",
 							"cluster_id":       "woke-cluster",
 							"term":             uint64(3),
@@ -1534,7 +1548,10 @@ func TestTxRollbackErrorEvictsPoisonedConnectionFromPool(t *testing.T) {
 					if !handleMockAuth(serverEnd, "admin", "adminpass") {
 						return
 					}
-				case cmdBegin:
+				case cmdBeginEx:
+					if _, err := mockReadBytes(serverEnd); err != nil {
+						return
+					}
 					if inTx {
 						poisonedBeginRejected.Add(1)
 						_ = mockWriteResp(serverEnd, StatusError, "ERROR: A transaction is already in progress.", nil)
@@ -1599,5 +1616,95 @@ func TestTxRollbackErrorEvictsPoisonedConnectionFromPool(t *testing.T) {
 	}
 	if got := dialCount.Load(); got != 3 {
 		t.Fatalf("expected 3 fresh dials (conn #1 & #2 evicted after failed rollbacks), got %d", got)
+	}
+}
+
+func TestPhase0_SetUnwrapsEnvelopeAndTxCollectionQuery(t *testing.T) {
+	var txSawQuery atomic.Bool
+	srv := startMockTLSServer(t, "127.0.0.1:0", func(conn net.Conn, cmd byte) bool {
+		switch cmd {
+		case cmdAuthenticate:
+			return handleMockAuth(conn, "admin", "adminpass")
+		case cmdCollectionItemSet:
+			_, _ = mockReadString(conn)
+			key, _ := mockReadString(conn)
+			_, _ = mockReadBytes(conn)
+			doc, _ := bson.Marshal(bson.M{"_id": key, "name": "Ada"})
+			env, _ := bson.Marshal(bson.M{"document": bson.Raw(doc), "commit_lsn": int64(321)})
+			_ = mockWriteResp(conn, StatusOK, "OK", env)
+			return true
+		case cmdBeginEx:
+			if _, err := mockReadBytes(conn); err != nil {
+				return false
+			}
+			_ = mockWriteResp(conn, StatusOK, "OK", []byte("tx-q-1"))
+			return true
+		case cmdCollectionQuery:
+			col, _ := mockReadString(conn)
+			_, _ = mockReadBytes(conn)
+			if col == "users" {
+				txSawQuery.Store(true)
+			}
+			res, _ := bson.Marshal(bson.M{"results": []bson.M{{"_id": "u1", "name": "Ada"}}})
+			_ = mockWriteResp(conn, StatusOK, "OK", res)
+			return true
+		case cmdCommit:
+			raw, _ := bson.Marshal(bson.M{"commit_lsn": int64(322)})
+			_ = mockWriteResp(conn, StatusOK, "OK", raw)
+			return true
+		default:
+			return false
+		}
+	})
+
+	c := NewClient(ClientOptions{
+		Host:          srv.host,
+		Port:          srv.port,
+		Username:      "admin",
+		Password:      "adminpass",
+		ServerCertPEM: srv.certPEM,
+		PoolSize:      2,
+	})
+	if err := c.Connect(); err != nil {
+		t.Fatalf("Connect: %v", err)
+	}
+	defer c.Close()
+
+	setResp, err := c.CollectionItemSetContext(context.Background(), "users", "u1", bson.M{"name": "Ada"})
+	if err != nil || !setResp.OK() {
+		t.Fatalf("CollectionItemSetContext failed: resp=%v err=%v", setResp, err)
+	}
+	if setResp.CommitLSN() != 321 || c.SessionLSN() != 321 {
+		t.Fatalf("expected commit_lsn=321 observed, got resp=%d session=%d", setResp.CommitLSN(), c.SessionLSN())
+	}
+	var doc bson.M
+	if err := setResp.BSON(&doc); err != nil {
+		t.Fatalf("setResp.BSON failed: %v", err)
+	}
+	if doc["_id"] != "u1" || doc["name"] != "Ada" {
+		t.Fatalf("expected unwrapped document, got %+v", doc)
+	}
+
+	tx, err := c.Begin()
+	if err != nil {
+		t.Fatalf("Begin: %v", err)
+	}
+	lim := 10
+	qResp, err := tx.CollectionQueryContext(context.Background(), "users", Query{Limit: &lim})
+	if err != nil || !qResp.OK() {
+		t.Fatalf("tx.CollectionQueryContext failed: resp=%v err=%v", qResp, err)
+	}
+	var rows []bson.M
+	if err := qResp.UnmarshalResults(&rows); err != nil || len(rows) != 1 || rows[0]["_id"] != "u1" {
+		t.Fatalf("unexpected tx query results: rows=%+v err=%v", rows, err)
+	}
+	if !txSawQuery.Load() {
+		t.Fatal("expected server to receive cmdCollectionQuery on pinned TX connection")
+	}
+	if _, err := tx.Commit(); err != nil {
+		t.Fatalf("Commit: %v", err)
+	}
+	if c.SessionLSN() != 322 {
+		t.Fatalf("expected SessionLSN=322 after commit, got %d", c.SessionLSN())
 	}
 }

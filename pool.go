@@ -375,6 +375,12 @@ func (c *Client) ConnectContext(ctx context.Context) error {
 		}
 		return nil
 	}
+	nowNano := time.Now().UnixNano()
+	for _, cw := range dialed {
+		if cw != nil {
+			cw.lastUsedNano.Store(nowNano)
+		}
+	}
 	c.idle = append(c.idle, dialed...)
 	c.activeSlots = len(c.idle)
 	c.connected = true
@@ -575,13 +581,13 @@ func (c *Client) dialAndAuthOnce(ctx context.Context) (*connWrapper, error) {
 
 func (c *Client) performHello(ctx context.Context, cw *connWrapper, database string) error {
 	helloDoc := bson.M{
-		"protocol_version": 2,
+		"protocol_version": 3,
 		"client_name":      "LunaDB-client-go",
 		"client_version":   "3.0.0",
 		"capabilities": []string{
 			"structured_errors", "index_v2", "schema", "tx_options",
 			"auth_token", "cursor", "analyze", "compact",
-			"quota_errors", "timelines", "atomic_ops", "change_streams", "hybrid_search",
+			"quota_errors", "timelines", "atomic_ops", "change_streams", "hybrid_search", "causal_reads",
 		},
 	}
 	if database != "" {
@@ -658,13 +664,6 @@ func (c *Client) performAuthentication(ctx context.Context, cw *connWrapper, use
 		return nil
 	}
 	return fmt.Errorf("%w: %w", ErrAuthFailed, resp.Err())
-}
-
-// acquireConn borrows a healthy connection from the pool, evicting expired idle sockets,
-// auto-healing degraded slots, and respecting context cancellation and AcquireTimeout.
-func (c *Client) acquireConn(ctx context.Context) (*connWrapper, error) {
-	cw, _, err := c.acquireConnWithState(ctx)
-	return cw, err
 }
 
 func (c *Client) acquireConnWithState(ctx context.Context) (*connWrapper, bool, error) {

@@ -19,7 +19,7 @@ import (
 	"sync/atomic"
 	"time"
 
-	client "github.com/adoboscan21/lunadb-client-go/v2"
+	client "github.com/adoboscan21/lunadb-client-go/v3"
 )
 
 const (
@@ -722,28 +722,54 @@ func (c *Client) CollectionItemSet(ctx context.Context, collection, key string, 
 	return nil
 }
 
-// CollectionItemUpdate applies a partial patch to key and optionally decodes the updated document into out.
+// CollectionItemUpdate applies a partial patch to key via atomic mutate ($set for plain patches)
+// and optionally decodes the updated document into out.
 func (c *Client) CollectionItemUpdate(ctx context.Context, collection, key string, patch any, out any) error {
-	var res struct {
-		Value json.RawMessage `json:"value"`
-	}
-	err := c.RPC(ctx, map[string]any{
-		"op":         "update",
-		"collection": collection,
-		"key":        key,
-		"patch":      patch,
-	}, &res)
+	upd, err := normalizePatchToMutateUpdate(patch)
 	if err != nil {
 		return err
 	}
-	if out != nil && len(res.Value) > 0 && string(res.Value) != "null" {
-		dec := json.NewDecoder(bytes.NewReader(res.Value))
-		dec.UseNumber()
-		if err := dec.Decode(out); err != nil {
-			return fmt.Errorf("lunadb httpclient: decode updated value: %w", err)
+	res, err := c.CollectionItemMutate(ctx, collection, key, upd, &client.MutateOptions{ReturnDocument: "after"}, out)
+	if err != nil {
+		return err
+	}
+	if !res.Matched {
+		return &HTTPError{
+			HTTPStatus: http.StatusNotFound,
+			Code:       client.ErrCodeNotFound,
+			Message:    "document not found",
 		}
 	}
 	return nil
+}
+
+func normalizePatchToMutateUpdate(patch any) (any, error) {
+	if patch == nil {
+		return nil, errors.New("lunadb httpclient: patch payload is required")
+	}
+	raw, err := json.Marshal(patch)
+	if err != nil {
+		return nil, fmt.Errorf("lunadb httpclient: marshal patch: %w", err)
+	}
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	var m map[string]any
+	if err := dec.Decode(&m); err != nil {
+		return nil, fmt.Errorf("lunadb httpclient: patch must serialize as an object: %w", err)
+	}
+	for k := range m {
+		if strings.HasPrefix(k, "$") {
+			return m, nil
+		}
+	}
+	clean := make(map[string]any, len(m))
+	for k, v := range m {
+		if k == "_id" || k == "created_at" || k == "updated_at" {
+			continue
+		}
+		clean[k] = v
+	}
+	return map[string]any{"$set": clean}, nil
 }
 
 // MutateResult describes the response from PATCH /v1/collections/{collection}/documents/{key} or op: "mutate".
@@ -892,12 +918,8 @@ func (c *Client) CollectionAnalyze(ctx context.Context, collection string) (*cli
 	}
 	if v, ok := toInt64(raw["analyzed_indexes"]); ok {
 		out.AnalyzedIndexes = int(v)
-	} else if v, ok := toInt64(raw["analyzedIndexes"]); ok {
-		out.AnalyzedIndexes = int(v)
 	}
 	if v, ok := toInt64(raw["estimated_doc_count"]); ok {
-		out.EstimatedDocCount = v
-	} else if v, ok := toInt64(raw["estimatedDocCount"]); ok {
 		out.EstimatedDocCount = v
 	}
 	return out, nil

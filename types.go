@@ -4,8 +4,6 @@ import (
 	"crypto/tls"
 	"encoding/json"
 	"fmt"
-	"strconv"
-	"strings"
 	"time"
 
 	"go.mongodb.org/mongo-driver/bson"
@@ -17,6 +15,7 @@ type CommandResponse struct {
 	Status     string
 	Message    string
 	RawData    []byte
+	commitLSN  uint64
 }
 
 // OK reports whether the server returned StatusOK.
@@ -58,6 +57,9 @@ func (r *CommandResponse) CommitLSN() uint64 {
 	if r == nil {
 		return 0
 	}
+	if r.commitLSN > 0 {
+		return r.commitLSN
+	}
 	if len(r.RawData) >= 5 {
 		if rv, err := bson.Raw(r.RawData).LookupErr("commit_lsn"); err == nil {
 			switch rv.Type {
@@ -69,14 +71,6 @@ func (r *CommandResponse) CommitLSN() uint64 {
 				if v := rv.Int32(); v > 0 {
 					return uint64(v)
 				}
-			}
-		}
-	}
-	if idx := strings.LastIndex(r.Message, "[lsn="); idx >= 0 {
-		tail := r.Message[idx+5:]
-		if end := strings.IndexByte(tail, ']'); end > 0 {
-			if parsed, err := strconv.ParseUint(tail[:end], 10, 64); err == nil {
-				return parsed
 			}
 		}
 	}
@@ -170,29 +164,29 @@ func (r *GetResult) Value(v any) error {
 
 // OrderByClause defines a sorting criterion for CollectionQuery.
 type OrderByClause struct {
-	Field     string `bson:"field"`
-	Direction string `bson:"direction"` // "asc" or "desc"
+	Field     string `bson:"field" json:"field"`
+	Direction string `bson:"direction" json:"direction"` // "asc" or "desc"
 }
 
 // LookupClause defines a 1-to-N join between collections.
 // The server always populates the target field "as" with an array of matched documents ([]bson.M).
 type LookupClause struct {
-	FromCollection string `bson:"from"`
-	LocalField     string `bson:"localField"`
-	ForeignField   string `bson:"foreignField"`
-	As             string `bson:"as"`
+	FromCollection string `bson:"from" json:"from"`
+	LocalField     string `bson:"localField" json:"localField"`
+	ForeignField   string `bson:"foreignField" json:"foreignField"`
+	As             string `bson:"as" json:"as"`
 }
 
 // Aggregation defines a typed aggregation specification usable inside Query.Aggregations.
 type Aggregation struct {
-	Func  string `bson:"func"`  // "sum", "avg", "min", "max", "count"
-	Field string `bson:"field"` // Field name or "*" for count
+	Func  string `bson:"func" json:"func"`   // "sum", "avg", "min", "max", "count"
+	Field string `bson:"field" json:"field"` // Field name or "*" for count
 }
 
 // UpdateManyItem represents a single entry in CollectionItemUpdateMany payloads.
 type UpdateManyItem struct {
-	ID    string `bson:"_id"`
-	Patch any    `bson:"patch"`
+	ID    string `bson:"_id" json:"_id"`
+	Patch any    `bson:"patch" json:"patch"`
 }
 
 // TextSearchClause configures an Okapi BM25 full-text search query over an NSFullText index (v2.2+).

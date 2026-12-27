@@ -164,6 +164,15 @@ func ParseURI(raw string) (ClientOptions, error) {
 			if opts.Database == "" {
 				opts.Database = val
 			}
+		case "readPreference", "read_preference":
+			switch strings.ToLower(strings.TrimSpace(val)) {
+			case "primary":
+				opts.ReadPreference = ReadPrimary
+			case "secondarypreferred", "secondary_preferred":
+				opts.ReadPreference = ReadSecondaryPreferred
+			default:
+				return ClientOptions{}, fmt.Errorf("lunadb: invalid readPreference %q", val)
+			}
 		}
 	}
 

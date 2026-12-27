@@ -88,6 +88,17 @@ func TestReadResponseFrame_AntiOOMAndTruncated(t *testing.T) {
 	}
 }
 
+func buildFrame(cmd byte, fn func(fb *frameBuilder) error) ([]byte, error) {
+	fb, err := acquireFrameBuilder(cmd, fn)
+	if err != nil {
+		return nil, err
+	}
+	defer releaseFrameBuilder(fb)
+	cp := make([]byte, fb.buf.Len())
+	copy(cp, fb.buf.Bytes())
+	return cp, nil
+}
+
 func TestFrameBuilder_ValidationLimits(t *testing.T) {
 	// Over MaxAuthFieldLen
 	longUser := strings.Repeat("u", int(MaxAuthFieldLen)+1)

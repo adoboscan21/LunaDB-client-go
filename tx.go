@@ -32,53 +32,9 @@ func (c *Client) Begin() (*Tx, error) {
 	return c.BeginContext(context.Background())
 }
 
-// BeginContext starts a new ACID transaction on a dedicated connection from the pool.
+// BeginContext starts a new ACID transaction on a dedicated connection from the pool via cmdBeginEx (opcode 32).
 func (c *Client) BeginContext(ctx context.Context) (*Tx, error) {
-	cw, reusedIdle, err := c.acquireConnWithState(ctx)
-	if err != nil {
-		return nil, err
-	}
-
-	var beginFrame = [1]byte{cmdBegin}
-	resp, rtErr := c.roundTrip(ctx, cw, beginFrame[:])
-	if rtErr != nil {
-		failedAt := cw.lastUsedNano.Load()
-		c.releaseConn(cw, false)
-		if reusedIdle && isRetryableDeadSocketErr(ctx, rtErr) {
-			c.evictIdleUpTo(failedAt)
-			cw2, _, err2 := c.acquireConnWithState(ctx)
-			if err2 != nil {
-				return nil, fmt.Errorf("failed to begin transaction: %w", err2)
-			}
-			cw = cw2
-			resp, rtErr = c.roundTrip(ctx, cw, beginFrame[:])
-			if rtErr != nil {
-				c.releaseConn(cw, false)
-				return nil, fmt.Errorf("failed to begin transaction: %w", rtErr)
-			}
-		} else {
-			return nil, fmt.Errorf("failed to begin transaction: %w", rtErr)
-		}
-	}
-	if !resp.OK() {
-		healthy := !serverWillCloseConnection(resp)
-		if !healthy && resp.StatusCode == StatusUnauthorized {
-			c.markUnauthenticated()
-		}
-		evictPool := responseRequiresPoolEviction(resp)
-		c.releaseConn(cw, healthy)
-		if evictPool {
-			c.evictIdleUpTo(time.Now().UnixNano())
-		}
-		return nil, fmt.Errorf("failed to begin transaction: %w", resp.Err())
-	}
-
-	return &Tx{
-		client: c,
-		cw:     cw,
-		id:     string(resp.RawData),
-		closed: false,
-	}, nil
+	return c.BeginExContext(ctx, TxOptions{})
 }
 
 func (t *Tx) executeBuiltFrame(ctx context.Context, cmd byte, fn func(fb *frameBuilder) error) (*CommandResponse, error) {
@@ -250,7 +206,7 @@ func (t *Tx) CollectionItemSetContext(ctx context.Context, collectionName, key s
 	if err != nil {
 		return nil, fmt.Errorf("bson marshal error: %w", err)
 	}
-	return t.executeBuiltFrame(ctx, cmdCollectionItemSet, func(fb *frameBuilder) error {
+	resp, err := t.executeBuiltFrame(ctx, cmdCollectionItemSet, func(fb *frameBuilder) error {
 		if err := fb.writeString(collectionName); err != nil {
 			return err
 		}
@@ -259,6 +215,11 @@ func (t *Tx) CollectionItemSetContext(ctx context.Context, collectionName, key s
 		}
 		return fb.writeBytes(valueBytes)
 	})
+	if err != nil {
+		return nil, err
+	}
+	unwrapSetResponse(resp)
+	return resp, nil
 }
 
 // CollectionItemSetMany queues a batch insert inside the transaction.
@@ -285,21 +246,29 @@ func (t *Tx) CollectionItemUpdate(collectionName, key string, patchValue any) (*
 	return t.CollectionItemUpdateContext(context.Background(), collectionName, key, patchValue)
 }
 
-// CollectionItemUpdateContext queues a partial document patch inside the transaction respecting ctx.
+// CollectionItemUpdateContext queues a partial document patch inside the transaction via cmdCollectionItemMutate (opcode 38).
 func (t *Tx) CollectionItemUpdateContext(ctx context.Context, collectionName, key string, patchValue any) (*CommandResponse, error) {
-	patchBytes, err := bson.Marshal(patchValue)
+	upd, err := normalizePatchToMutateUpdate(patchValue)
 	if err != nil {
-		return nil, fmt.Errorf("bson marshal error: %w", err)
+		return nil, err
 	}
-	return t.executeBuiltFrame(ctx, cmdCollectionItemUpdate, func(fb *frameBuilder) error {
+	reqBytes, err := encodeMutateRequestBSON(upd, MutateOptions{ReturnDocument: "after"})
+	if err != nil {
+		return nil, err
+	}
+	resp, err := t.executeBuiltFrame(ctx, cmdCollectionItemMutate, func(fb *frameBuilder) error {
 		if err := fb.writeString(collectionName); err != nil {
 			return err
 		}
 		if err := fb.writeString(key); err != nil {
 			return err
 		}
-		return fb.writeBytes(patchBytes)
+		return fb.writeBytes(reqBytes)
 	})
+	if err != nil {
+		return nil, err
+	}
+	return unwrapUpdateMutateResponse(resp), nil
 }
 
 // CollectionItemUpdateMany queues multiple partial patches inside the transaction.
@@ -313,16 +282,12 @@ func (t *Tx) CollectionItemUpdateManyContext(ctx context.Context, collectionName
 	if err != nil {
 		return nil, fmt.Errorf("bson marshal error: %w", err)
 	}
-	frame, err := buildFrame(cmdCollectionItemUpdateMany, func(fb *frameBuilder) error {
+	return t.executeBuiltFrame(ctx, cmdCollectionItemUpdateMany, func(fb *frameBuilder) error {
 		if err := fb.writeString(collectionName); err != nil {
 			return err
 		}
 		return fb.writeBytes(itemsBytes)
 	})
-	if err != nil {
-		return nil, err
-	}
-	return t.executeFrame(ctx, frame)
 }
 
 // CollectionItemDelete queues an item deletion inside the transaction.
@@ -332,16 +297,12 @@ func (t *Tx) CollectionItemDelete(collectionName, key string) (*CommandResponse,
 
 // CollectionItemDeleteContext queues an item deletion inside the transaction respecting ctx.
 func (t *Tx) CollectionItemDeleteContext(ctx context.Context, collectionName, key string) (*CommandResponse, error) {
-	frame, err := buildFrame(cmdCollectionItemDelete, func(fb *frameBuilder) error {
+	return t.executeBuiltFrame(ctx, cmdCollectionItemDelete, func(fb *frameBuilder) error {
 		if err := fb.writeString(collectionName); err != nil {
 			return err
 		}
 		return fb.writeString(key)
 	})
-	if err != nil {
-		return nil, err
-	}
-	return t.executeFrame(ctx, frame)
 }
 
 // CollectionItemDeleteMany queues multiple item deletions inside the transaction.
@@ -351,16 +312,31 @@ func (t *Tx) CollectionItemDeleteMany(collectionName string, keys []string) (*Co
 
 // CollectionItemDeleteManyContext queues multiple item deletions inside the transaction respecting ctx.
 func (t *Tx) CollectionItemDeleteManyContext(ctx context.Context, collectionName string, keys []string) (*CommandResponse, error) {
-	frame, err := buildFrame(cmdCollectionItemDeleteMany, func(fb *frameBuilder) error {
+	return t.executeBuiltFrame(ctx, cmdCollectionItemDeleteMany, func(fb *frameBuilder) error {
 		if err := fb.writeString(collectionName); err != nil {
 			return err
 		}
 		return fb.writeKeysSlice(keys)
 	})
+}
+
+// CollectionQuery executes a structured query inside the transaction (Read-Your-Own-Writes).
+func (t *Tx) CollectionQuery(collectionName string, query Query) (*CommandResponse, error) {
+	return t.CollectionQueryContext(context.Background(), collectionName, query)
+}
+
+// CollectionQueryContext executes a structured query inside the transaction respecting ctx.
+func (t *Tx) CollectionQueryContext(ctx context.Context, collectionName string, query Query) (*CommandResponse, error) {
+	queryBytes, err := bson.Marshal(query)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("bson marshal query error: %w", err)
 	}
-	return t.executeFrame(ctx, frame)
+	return t.executeBuiltFrame(ctx, cmdCollectionQuery, func(fb *frameBuilder) error {
+		if err := fb.writeString(collectionName); err != nil {
+			return err
+		}
+		return fb.writeBytes(queryBytes)
+	})
 }
 
 // CollectionUpdateWhere queues conditional updates matching query inside the transaction.
@@ -378,7 +354,7 @@ func (t *Tx) CollectionUpdateWhereContext(ctx context.Context, collectionName st
 	if err != nil {
 		return nil, fmt.Errorf("bson marshal patch error: %w", err)
 	}
-	frame, err := buildFrame(cmdCollectionUpdateWhere, func(fb *frameBuilder) error {
+	return t.executeBuiltFrame(ctx, cmdCollectionUpdateWhere, func(fb *frameBuilder) error {
 		if err := fb.writeString(collectionName); err != nil {
 			return err
 		}
@@ -387,10 +363,6 @@ func (t *Tx) CollectionUpdateWhereContext(ctx context.Context, collectionName st
 		}
 		return fb.writeBytes(patchBytes)
 	})
-	if err != nil {
-		return nil, err
-	}
-	return t.executeFrame(ctx, frame)
 }
 
 // CollectionDeleteWhere queues conditional deletions matching query inside the transaction.
@@ -404,16 +376,12 @@ func (t *Tx) CollectionDeleteWhereContext(ctx context.Context, collectionName st
 	if err != nil {
 		return nil, fmt.Errorf("bson marshal query error: %w", err)
 	}
-	frame, err := buildFrame(cmdCollectionDeleteWhere, func(fb *frameBuilder) error {
+	return t.executeBuiltFrame(ctx, cmdCollectionDeleteWhere, func(fb *frameBuilder) error {
 		if err := fb.writeString(collectionName); err != nil {
 			return err
 		}
 		return fb.writeBytes(queryBytes)
 	})
-	if err != nil {
-		return nil, err
-	}
-	return t.executeFrame(ctx, frame)
 }
 
 // CollectionItemMutate executes an atomic conditional in-place update or upsert within the active transaction (Read-Your-Own-Writes).

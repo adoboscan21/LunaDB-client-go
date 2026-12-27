@@ -13,7 +13,7 @@ import (
 	"testing"
 	"time"
 
-	client "github.com/adoboscan21/lunadb-client-go/v2"
+	client "github.com/adoboscan21/lunadb-client-go/v3"
 )
 
 func testCertPEM(srv *httptest.Server) []byte {

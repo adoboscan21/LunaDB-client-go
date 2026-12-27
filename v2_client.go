@@ -140,6 +140,84 @@ func (c *Client) IssueAuthToken(ttlSeconds uint32) (*TokenResult, error) {
 	return c.IssueAuthTokenContext(context.Background(), ttlSeconds)
 }
 
+func unwrapSetResponse(resp *CommandResponse) {
+	if resp == nil || !resp.OK() || len(resp.RawData) == 0 {
+		return
+	}
+	if lsn := resp.CommitLSN(); lsn > 0 {
+		resp.commitLSN = lsn
+	}
+	var env struct {
+		Document bson.Raw `bson:"document"`
+	}
+	if err := bson.Unmarshal(resp.RawData, &env); err == nil && len(env.Document) > 0 {
+		cp := make([]byte, len(env.Document))
+		copy(cp, env.Document)
+		resp.RawData = cp
+	}
+}
+
+func normalizePatchToMutateUpdate(patchValue any) (any, error) {
+	if patchValue == nil {
+		return nil, fmt.Errorf("patch value cannot be nil")
+	}
+	raw, err := bson.Marshal(patchValue)
+	if err != nil {
+		return nil, fmt.Errorf("bson marshal error: %w", err)
+	}
+	elems, err := bson.Raw(raw).Elements()
+	if err != nil {
+		return nil, fmt.Errorf("invalid bson patch payload: %w", err)
+	}
+	for _, el := range elems {
+		k := el.Key()
+		if len(k) > 0 && k[0] == '$' {
+			return patchValue, nil
+		}
+	}
+	filtered := make(bson.D, 0, len(elems))
+	for _, el := range elems {
+		k := el.Key()
+		if k == "_id" || k == "created_at" || k == "updated_at" {
+			continue
+		}
+		filtered = append(filtered, bson.E{Key: k, Value: el.Value()})
+	}
+	return bson.D{{Key: "$set", Value: filtered}}, nil
+}
+
+func unwrapUpdateMutateResponse(resp *CommandResponse) *CommandResponse {
+	if resp == nil || !resp.OK() || len(resp.RawData) == 0 {
+		return resp
+	}
+	var wire struct {
+		Matched   bool     `bson:"matched"`
+		CommitLSN int64    `bson:"commit_lsn"`
+		Document  bson.Raw `bson:"document"`
+	}
+	if err := bson.Unmarshal(resp.RawData, &wire); err != nil {
+		return resp
+	}
+	if wire.CommitLSN > 0 {
+		resp.commitLSN = uint64(wire.CommitLSN)
+	}
+	if !wire.Matched {
+		resp.StatusCode = StatusNotFound
+		resp.Status = getStatusString(StatusNotFound)
+		resp.Message = "NOT FOUND"
+		resp.RawData = nil
+		return resp
+	}
+	if len(wire.Document) > 0 {
+		cp := make([]byte, len(wire.Document))
+		copy(cp, wire.Document)
+		resp.RawData = cp
+	} else {
+		resp.RawData = nil
+	}
+	return resp
+}
+
 func encodeMutateRequestBSON(update any, opts ...MutateOptions) ([]byte, error) {
 	if update == nil {
 		return nil, fmt.Errorf("mutate update payload cannot be nil")
@@ -336,11 +414,7 @@ func (c *Client) RunInTx(ctx context.Context, fn func(tx *Tx) error, opts ...Run
 		}
 		var tx *Tx
 		var err error
-		if cfg.ReadOnly || cfg.TimeoutMs > 0 || cfg.MaxWriteBytes > 0 {
-			tx, err = c.BeginExContext(ctx, cfg.TxOptions)
-		} else {
-			tx, err = c.BeginContext(ctx)
-		}
+		tx, err = c.BeginExContext(ctx, cfg.TxOptions)
 		if err != nil {
 			return err
 		}

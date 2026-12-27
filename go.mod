@@ -1,4 +1,4 @@
-module github.com/adoboscan21/lunadb-client-go/v2
+module github.com/adoboscan21/lunadb-client-go/v3
 
 go 1.24.4
 

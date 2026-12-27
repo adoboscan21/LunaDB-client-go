@@ -28,21 +28,15 @@ func TestWave3_BeginAndBeginExRecoverFromDeadIdleSocketAndEvictSiblings(t *testi
 			raw, _ := bson.Marshal(bson.M{"list": []string{"users"}})
 			_ = mockWriteResp(conn, StatusOK, "OK", raw)
 			return true
-		case cmdBegin:
-			if dropFirstBegin.CompareAndSwap(true, false) {
-				// Simulate silent idle socket drop (e.g., server restart / NAT / proxy idle drop).
-				return false
-			}
-			_ = mockWriteResp(conn, StatusOK, "OK", []byte("tx-fresh-1"))
-			return true
 		case cmdBeginEx:
 			if _, err := mockReadBytes(conn); err != nil {
 				return false
 			}
 			if dropFirstBegin.CompareAndSwap(true, false) {
+				// Simulate silent idle socket drop (e.g., server restart / NAT / proxy idle drop).
 				return false
 			}
-			_ = mockWriteResp(conn, StatusOK, "OK", []byte("tx-ex-fresh-1"))
+			_ = mockWriteResp(conn, StatusOK, "OK", []byte("tx-fresh-1"))
 			return true
 		case cmdRollback:
 			_ = mockWriteResp(conn, StatusOK, "OK", nil)
@@ -95,7 +89,7 @@ func TestWave3_BeginAndBeginExRecoverFromDeadIdleSocketAndEvictSiblings(t *testi
 	if err != nil {
 		t.Fatalf("BeginExContext failed to recover from dead idle socket: %v", err)
 	}
-	if txEx.ID() != "tx-ex-fresh-1" {
+	if txEx.ID() != "tx-fresh-1" {
 		t.Fatalf("unexpected txEx ID %q", txEx.ID())
 	}
 	_, _ = txEx.Rollback()

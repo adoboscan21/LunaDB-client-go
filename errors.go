@@ -3,7 +3,6 @@ package client
 import (
 	"errors"
 	"fmt"
-	"strings"
 )
 
 var (
@@ -78,6 +77,7 @@ const (
 	ErrCodeImmutableField     = "ERR_IMMUTABLE_FIELD"
 	ErrCodeResumeTokenExpired = "ERR_RESUME_TOKEN_EXPIRED"
 	ErrCodeReplicaLagExceeded = "ERR_REPLICA_LAG_EXCEEDED"
+	ErrCodeNotFound           = "ERR_NOT_FOUND"
 )
 
 // ServerError represents a non-OK logical status returned by the LunaDB server,
@@ -151,30 +151,6 @@ func (e *ServerError) Unwrap() error {
 		return ErrResumeTokenExpired
 	case ErrCodeReplicaLagExceeded:
 		return ErrReplicaLagExceeded
-	}
-	// Fallback matching for plain text messages
-	msg := strings.ToLower(e.Message)
-	switch {
-	case strings.Contains(msg, "mvcc write-write conflict"):
-		return ErrMVCCConflict
-	case strings.Contains(msg, "unique index constraint violation"):
-		return ErrUniqueViolation
-	case strings.Contains(msg, "schema validation failed"):
-		return ErrSchemaViolation
-	case strings.Contains(msg, "read-only replica"):
-		return ErrReadOnlyReplica
-	case strings.Contains(msg, "quota exceeded"):
-		return ErrQuotaExceeded
-	case strings.Contains(msg, "rate limit exceeded"):
-		return ErrRateLimited
-	case strings.Contains(msg, "suspended"):
-		return ErrTenantSuspended
-	case strings.Contains(msg, "waking"):
-		return ErrEndpointWaking
-	case strings.Contains(msg, "lease expired or fenced"):
-		return ErrFencedPrimary
-	case strings.Contains(msg, "already exists"):
-		return ErrKeyExists
 	}
 	return nil
 }

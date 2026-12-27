@@ -15,10 +15,10 @@ import (
 // Protocol CommandType opcodes (1..27) matching LunaDB internal/protocol/protocol.go.
 const (
 	// Collection Management Commands
-	cmdCollectionCreate      byte = 1
-	cmdCollectionDelete      byte = 2
-	cmdCollectionList        byte = 3
-	cmdCollectionIndexCreate byte = 4
+	cmdCollectionCreate byte = 1
+	cmdCollectionDelete byte = 2
+	cmdCollectionList   byte = 3
+	// opcode 4 reserved (removed legacy cmdCollectionIndexCreate)
 	cmdCollectionIndexDelete byte = 5
 	cmdCollectionIndexList   byte = 6
 
@@ -30,7 +30,7 @@ const (
 	cmdCollectionItemList       byte = 11
 	cmdCollectionQuery          byte = 12
 	cmdCollectionItemDeleteMany byte = 13
-	cmdCollectionItemUpdate     byte = 14
+	// opcode 14 reserved (removed legacy cmdCollectionItemUpdate)
 	cmdCollectionItemUpdateMany byte = 15
 	cmdCollectionUpdateWhere    byte = 16
 	cmdCollectionDeleteWhere    byte = 17
@@ -49,23 +49,22 @@ const (
 	cmdRestore byte = 24
 
 	// Transaction Commands
-	cmdBegin    byte = 25
+	// opcode 25 reserved (removed legacy cmdBegin)
 	cmdCommit   byte = 26
 	cmdRollback byte = 27
 
-	// Protocol v2 Additive Commands (28..36)
-	cmdHello               byte = 28
-	cmdIndexCreateEx       byte = 29
-	cmdCollectionSchemaSet byte = 30
-	cmdCollectionSchemaGet byte = 31
-	cmdBeginEx             byte = 32
-	cmdAuthToken           byte = 33
-	cmdTokenIssue          byte = 34
-	cmdAnalyze             byte = 35
-	cmdCompact             byte = 36
-	cmdReplStream          byte = 37
+	// Protocol v3 Canonical Commands (28..39)
+	cmdHello                byte = 28
+	cmdIndexCreateEx        byte = 29
+	cmdCollectionSchemaSet  byte = 30
+	cmdCollectionSchemaGet  byte = 31
+	cmdBeginEx              byte = 32
+	cmdAuthToken            byte = 33
+	cmdTokenIssue           byte = 34
+	cmdAnalyze              byte = 35
+	cmdCompact              byte = 36
 	cmdCollectionItemMutate byte = 38
-	cmdWatch               byte = 39
+	cmdWatch                byte = 39
 
 	// Watch server->client sub-frame kinds
 	watchFrameEvent     byte = 1
@@ -87,7 +86,6 @@ const (
 const (
 	MaxAuthFieldLen        uint32 = 1024
 	MaxTokenFieldLen       uint32 = 4096
-	MaxHelloPayloadLen     uint32 = 64 * 1024
 	MaxBcryptPasswordBytes int    = 72
 	MaxStringLen           uint32 = 32 * 1024 * 1024  // 32 MB
 	MaxBytesLen            uint32 = 64 * 1024 * 1024  // 64 MB
@@ -214,22 +212,6 @@ func releaseFrameBuilder(fb *frameBuilder) {
 	}
 	fb.buf.Reset()
 	frameBuilderPool.Put(fb)
-}
-
-func buildFrame(cmd byte, fn func(fb *frameBuilder) error) ([]byte, error) {
-	var fb frameBuilder
-	fb.buf.Grow(64)
-	_ = fb.buf.WriteByte(cmd)
-	if fn != nil {
-		if err := fn(&fb); err != nil {
-			return nil, err
-		}
-	}
-	if fb.buf.Len() > MaxTotalPayloadLen {
-		return nil, fmt.Errorf("%w: frame size (%d bytes) exceeds maximum allowed limit (%d bytes)",
-			ErrPayloadTooLarge, fb.buf.Len(), MaxTotalPayloadLen)
-	}
-	return fb.buf.Bytes(), nil
 }
 
 func (fb *frameBuilder) checkTotalBudget(additional int) error {

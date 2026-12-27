@@ -12,7 +12,7 @@ import (
 	"strings"
 	"sync"
 
-	client "github.com/adoboscan21/lunadb-client-go/v2"
+	client "github.com/adoboscan21/lunadb-client-go/v3"
 )
 
 const maxWatchNDJSONLineBytes = 16 * 1024 * 1024 // 16 MiB per event line cap

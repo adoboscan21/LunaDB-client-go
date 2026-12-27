@@ -8,8 +8,8 @@ import (
 	"sync"
 	"testing"
 
-	client "github.com/adoboscan21/lunadb-client-go/v2"
-	"github.com/adoboscan21/lunadb-client-go/v2/httpclient"
+	client "github.com/adoboscan21/lunadb-client-go/v3"
+	"github.com/adoboscan21/lunadb-client-go/v3/httpclient"
 )
 
 func TestPhaseH_CausalSessionLSN_And_ReadPreferenceHeaders(t *testing.T) {

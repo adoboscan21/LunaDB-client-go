@@ -18,13 +18,9 @@ func (c *Client) CollectionCreate(name string) (*CommandResponse, error) {
 
 // CollectionCreateContext creates a new collection respecting ctx.
 func (c *Client) CollectionCreateContext(ctx context.Context, name string) (*CommandResponse, error) {
-	frame, err := buildFrame(cmdCollectionCreate, func(fb *frameBuilder) error {
+	return c.executeBuiltFrame(ctx, cmdCollectionCreate, func(fb *frameBuilder) error {
 		return fb.writeString(name)
 	})
-	if err != nil {
-		return nil, err
-	}
-	return c.executeFrame(ctx, frame)
 }
 
 // CollectionDelete deletes a collection and all of its secondary indexes.
@@ -34,13 +30,9 @@ func (c *Client) CollectionDelete(name string) (*CommandResponse, error) {
 
 // CollectionDeleteContext deletes a collection respecting ctx.
 func (c *Client) CollectionDeleteContext(ctx context.Context, name string) (*CommandResponse, error) {
-	frame, err := buildFrame(cmdCollectionDelete, func(fb *frameBuilder) error {
+	return c.executeBuiltFrame(ctx, cmdCollectionDelete, func(fb *frameBuilder) error {
 		return fb.writeString(name)
 	})
-	if err != nil {
-		return nil, err
-	}
-	return c.executeFrame(ctx, frame)
 }
 
 // CollectionList lists all user collections accessible to the authenticated user.
@@ -50,11 +42,7 @@ func (c *Client) CollectionList() ([]string, error) {
 
 // CollectionListContext lists all accessible user collections respecting ctx.
 func (c *Client) CollectionListContext(ctx context.Context) ([]string, error) {
-	frame, err := buildFrame(cmdCollectionList, nil)
-	if err != nil {
-		return nil, err
-	}
-	resp, err := c.executeFrame(ctx, frame)
+	resp, err := c.executeBuiltFrame(ctx, cmdCollectionList, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -78,18 +66,12 @@ func (c *Client) CollectionIndexCreate(collectionName, fieldName string) (*Comma
 	return c.CollectionIndexCreateContext(context.Background(), collectionName, fieldName)
 }
 
-// CollectionIndexCreateContext creates and backfills a secondary index respecting ctx.
+// CollectionIndexCreateContext creates and backfills a secondary index respecting ctx via cmdIndexCreateEx (opcode 29).
 func (c *Client) CollectionIndexCreateContext(ctx context.Context, collectionName, fieldName string) (*CommandResponse, error) {
-	frame, err := buildFrame(cmdCollectionIndexCreate, func(fb *frameBuilder) error {
-		if err := fb.writeString(collectionName); err != nil {
-			return err
-		}
-		return fb.writeString(fieldName)
+	return c.CollectionIndexCreateExContext(ctx, collectionName, IndexSpec{
+		Name:   fieldName,
+		Fields: []IndexFieldSpec{{Field: fieldName, Direction: "asc"}},
 	})
-	if err != nil {
-		return nil, err
-	}
-	return c.executeFrame(ctx, frame)
 }
 
 // CollectionIndexDelete drops a secondary index from the collection.
@@ -99,16 +81,12 @@ func (c *Client) CollectionIndexDelete(collectionName, fieldName string) (*Comma
 
 // CollectionIndexDeleteContext drops a secondary index respecting ctx.
 func (c *Client) CollectionIndexDeleteContext(ctx context.Context, collectionName, fieldName string) (*CommandResponse, error) {
-	frame, err := buildFrame(cmdCollectionIndexDelete, func(fb *frameBuilder) error {
+	return c.executeBuiltFrame(ctx, cmdCollectionIndexDelete, func(fb *frameBuilder) error {
 		if err := fb.writeString(collectionName); err != nil {
 			return err
 		}
 		return fb.writeString(fieldName)
 	})
-	if err != nil {
-		return nil, err
-	}
-	return c.executeFrame(ctx, frame)
 }
 
 // CollectionIndexList lists all indexed fields on a collection.
@@ -118,13 +96,9 @@ func (c *Client) CollectionIndexList(collectionName string) ([]string, error) {
 
 // CollectionIndexListContext lists all indexed fields on a collection respecting ctx.
 func (c *Client) CollectionIndexListContext(ctx context.Context, collectionName string) ([]string, error) {
-	frame, err := buildFrame(cmdCollectionIndexList, func(fb *frameBuilder) error {
+	resp, err := c.executeBuiltFrame(ctx, cmdCollectionIndexList, func(fb *frameBuilder) error {
 		return fb.writeString(collectionName)
 	})
-	if err != nil {
-		return nil, err
-	}
-	resp, err := c.executeFrame(ctx, frame)
 	if err != nil {
 		return nil, err
 	}
@@ -159,7 +133,7 @@ func (c *Client) CollectionItemSetContext(ctx context.Context, collectionName, k
 	if err != nil {
 		return nil, fmt.Errorf("bson marshal error: %w", err)
 	}
-	return c.executeBuiltFrame(ctx, cmdCollectionItemSet, func(fb *frameBuilder) error {
+	resp, err := c.executeBuiltFrame(ctx, cmdCollectionItemSet, func(fb *frameBuilder) error {
 		if err := fb.writeString(collectionName); err != nil {
 			return err
 		}
@@ -168,6 +142,11 @@ func (c *Client) CollectionItemSetContext(ctx context.Context, collectionName, k
 		}
 		return fb.writeBytes(valueBytes)
 	})
+	if err != nil {
+		return nil, err
+	}
+	unwrapSetResponse(resp)
+	return resp, nil
 }
 
 // CollectionItemSetMany inserts multiple documents in a single sharded batch.
@@ -194,21 +173,29 @@ func (c *Client) CollectionItemUpdate(collectionName, key string, patchValue any
 	return c.CollectionItemUpdateContext(context.Background(), collectionName, key, patchValue)
 }
 
-// CollectionItemUpdateContext partially patches an existing document respecting ctx.
+// CollectionItemUpdateContext partially patches an existing document respecting ctx via cmdCollectionItemMutate (opcode 38).
 func (c *Client) CollectionItemUpdateContext(ctx context.Context, collectionName, key string, patchValue any) (*CommandResponse, error) {
-	patchBytes, err := bson.Marshal(patchValue)
+	upd, err := normalizePatchToMutateUpdate(patchValue)
 	if err != nil {
-		return nil, fmt.Errorf("bson marshal error: %w", err)
+		return nil, err
 	}
-	return c.executeBuiltFrame(ctx, cmdCollectionItemUpdate, func(fb *frameBuilder) error {
+	reqBytes, err := encodeMutateRequestBSON(upd, MutateOptions{ReturnDocument: "after"})
+	if err != nil {
+		return nil, err
+	}
+	resp, err := c.executeBuiltFrame(ctx, cmdCollectionItemMutate, func(fb *frameBuilder) error {
 		if err := fb.writeString(collectionName); err != nil {
 			return err
 		}
 		if err := fb.writeString(key); err != nil {
 			return err
 		}
-		return fb.writeBytes(patchBytes)
+		return fb.writeBytes(reqBytes)
 	})
+	if err != nil {
+		return nil, err
+	}
+	return unwrapUpdateMutateResponse(resp), nil
 }
 
 // CollectionItemUpdateMany partially patches multiple documents in a single batch.
@@ -272,16 +259,12 @@ func (c *Client) CollectionItemDeleteMany(collectionName string, keys []string) 
 
 // CollectionItemDeleteManyContext deletes multiple keys respecting ctx.
 func (c *Client) CollectionItemDeleteManyContext(ctx context.Context, collectionName string, keys []string) (*CommandResponse, error) {
-	frame, err := buildFrame(cmdCollectionItemDeleteMany, func(fb *frameBuilder) error {
+	return c.executeBuiltFrame(ctx, cmdCollectionItemDeleteMany, func(fb *frameBuilder) error {
 		if err := fb.writeString(collectionName); err != nil {
 			return err
 		}
 		return fb.writeKeysSlice(keys)
 	})
-	if err != nil {
-		return nil, err
-	}
-	return c.executeFrame(ctx, frame)
 }
 
 // CollectionItemList retrieves all items in a collection (root only).
@@ -292,13 +275,9 @@ func (c *Client) CollectionItemList(collectionName string) (*CommandResponse, er
 
 // CollectionItemListContext retrieves all items in a collection (root only) respecting ctx.
 func (c *Client) CollectionItemListContext(ctx context.Context, collectionName string) (*CommandResponse, error) {
-	frame, err := buildFrame(cmdCollectionItemList, func(fb *frameBuilder) error {
+	return c.executeBuiltFrame(ctx, cmdCollectionItemList, func(fb *frameBuilder) error {
 		return fb.writeString(collectionName)
 	})
-	if err != nil {
-		return nil, err
-	}
-	return c.executeFrame(ctx, frame)
 }
 
 // CollectionQuery executes a structured query (filters, ordering, aggregations, lookups, explain).
@@ -343,7 +322,7 @@ func (c *Client) CollectionUpdateWhereContext(ctx context.Context, collectionNam
 	if err != nil {
 		return nil, fmt.Errorf("bson marshal patch error: %w", err)
 	}
-	frame, err := buildFrame(cmdCollectionUpdateWhere, func(fb *frameBuilder) error {
+	return c.executeBuiltFrame(ctx, cmdCollectionUpdateWhere, func(fb *frameBuilder) error {
 		if err := fb.writeString(collectionName); err != nil {
 			return err
 		}
@@ -352,10 +331,6 @@ func (c *Client) CollectionUpdateWhereContext(ctx context.Context, collectionNam
 		}
 		return fb.writeBytes(patchBytes)
 	})
-	if err != nil {
-		return nil, err
-	}
-	return c.executeFrame(ctx, frame)
 }
 
 // CollectionDeleteWhere deletes all documents matching query server-side in bounded chunks.
@@ -369,16 +344,12 @@ func (c *Client) CollectionDeleteWhereContext(ctx context.Context, collectionNam
 	if err != nil {
 		return nil, fmt.Errorf("bson marshal query error: %w", err)
 	}
-	frame, err := buildFrame(cmdCollectionDeleteWhere, func(fb *frameBuilder) error {
+	return c.executeBuiltFrame(ctx, cmdCollectionDeleteWhere, func(fb *frameBuilder) error {
 		if err := fb.writeString(collectionName); err != nil {
 			return err
 		}
 		return fb.writeBytes(queryBytes)
 	})
-	if err != nil {
-		return nil, err
-	}
-	return c.executeFrame(ctx, frame)
 }
 
 // =========================================================================
@@ -395,16 +366,12 @@ func (c *Client) ChangeUserPasswordContext(ctx context.Context, targetUsername, 
 	if len([]byte(newPassword)) > MaxBcryptPasswordBytes {
 		return nil, fmt.Errorf("%w: password exceeds %d bytes", ErrInvalidCredentials, MaxBcryptPasswordBytes)
 	}
-	frame, err := buildFrame(cmdChangeUserPassword, func(fb *frameBuilder) error {
+	return c.executeBuiltFrame(ctx, cmdChangeUserPassword, func(fb *frameBuilder) error {
 		if err := fb.writeAuthString(targetUsername, "target username"); err != nil {
 			return err
 		}
 		return fb.writeAuthString(newPassword, "new password")
 	})
-	if err != nil {
-		return nil, err
-	}
-	return c.executeFrame(ctx, frame)
 }
 
 // UserCreate creates a new RBAC user with the specified collection permissions ("read" or "write").
@@ -425,7 +392,7 @@ func (c *Client) UserCreateContext(ctx context.Context, username, password strin
 	if err != nil {
 		return nil, fmt.Errorf("bson marshal permissions error: %w", err)
 	}
-	frame, err := buildFrame(cmdUserCreate, func(fb *frameBuilder) error {
+	return c.executeBuiltFrame(ctx, cmdUserCreate, func(fb *frameBuilder) error {
 		if err := fb.writeAuthString(username, "username"); err != nil {
 			return err
 		}
@@ -434,10 +401,6 @@ func (c *Client) UserCreateContext(ctx context.Context, username, password strin
 		}
 		return fb.writeBytes(permsBytes)
 	})
-	if err != nil {
-		return nil, err
-	}
-	return c.executeFrame(ctx, frame)
 }
 
 // UserUpdate replaces a non-root user's RBAC permissions map.
@@ -454,16 +417,12 @@ func (c *Client) UserUpdateContext(ctx context.Context, username string, permiss
 	if err != nil {
 		return nil, fmt.Errorf("bson marshal permissions error: %w", err)
 	}
-	frame, err := buildFrame(cmdUserUpdate, func(fb *frameBuilder) error {
+	return c.executeBuiltFrame(ctx, cmdUserUpdate, func(fb *frameBuilder) error {
 		if err := fb.writeAuthString(username, "username"); err != nil {
 			return err
 		}
 		return fb.writeBytes(permsBytes)
 	})
-	if err != nil {
-		return nil, err
-	}
-	return c.executeFrame(ctx, frame)
 }
 
 // UserDelete permanently deletes a non-root user and invalidates their active sessions.
@@ -473,13 +432,9 @@ func (c *Client) UserDelete(username string) (*CommandResponse, error) {
 
 // UserDeleteContext permanently deletes a non-root user respecting ctx.
 func (c *Client) UserDeleteContext(ctx context.Context, username string) (*CommandResponse, error) {
-	frame, err := buildFrame(cmdUserDelete, func(fb *frameBuilder) error {
+	return c.executeBuiltFrame(ctx, cmdUserDelete, func(fb *frameBuilder) error {
 		return fb.writeAuthString(username, "username")
 	})
-	if err != nil {
-		return nil, err
-	}
-	return c.executeFrame(ctx, frame)
 }
 
 // Backup triggers an online non-blocking .tar.zst hot backup on the server (root only).
@@ -489,11 +444,7 @@ func (c *Client) Backup() (*CommandResponse, error) {
 
 // BackupContext triggers an online non-blocking .tar.zst hot backup (root only) respecting ctx.
 func (c *Client) BackupContext(ctx context.Context) (*CommandResponse, error) {
-	frame, err := buildFrame(cmdBackup, nil)
-	if err != nil {
-		return nil, err
-	}
-	return c.executeFrame(ctx, frame)
+	return c.executeBuiltFrame(ctx, cmdBackup, nil)
 }
 
 // Restore restores the database from a backup filename inside the server's backups directory (root only).
@@ -503,11 +454,7 @@ func (c *Client) Restore(backupName string) (*CommandResponse, error) {
 
 // RestoreContext restores the database from a backup filename (root only) respecting ctx.
 func (c *Client) RestoreContext(ctx context.Context, backupName string) (*CommandResponse, error) {
-	frame, err := buildFrame(cmdRestore, func(fb *frameBuilder) error {
+	return c.executeBuiltFrame(ctx, cmdRestore, func(fb *frameBuilder) error {
 		return fb.writeString(backupName)
 	})
-	if err != nil {
-		return nil, err
-	}
-	return c.executeFrame(ctx, frame)
 }

@@ -35,14 +35,15 @@ func TestPhaseA_UpdateOpsBuilderAndCommitLSN(t *testing.T) {
 		}
 	}
 
-	respMsg := &CommandResponse{StatusCode: StatusOK, Status: "OK", Message: "OK: Mutated [lsn=4281]"}
-	if got := respMsg.CommitLSN(); got != 4281 {
-		t.Fatalf("expected CommitLSN=4281 from message tag, got %d", got)
-	}
 	rawLSN, _ := bson.Marshal(bson.M{"commit_lsn": int64(9001)})
 	respBSON := &CommandResponse{StatusCode: StatusOK, Status: "OK", Message: "OK", RawData: rawLSN}
 	if got := respBSON.CommitLSN(); got != 9001 {
 		t.Fatalf("expected CommitLSN=9001 from BSON payload, got %d", got)
+	}
+	// Plain text message tags [lsn=...] are no longer scraped under Zero-Legacy v3.2.
+	respMsgOnly := &CommandResponse{StatusCode: StatusOK, Status: "OK", Message: "OK: Mutated [lsn=4281]"}
+	if got := respMsgOnly.CommitLSN(); got != 0 {
+		t.Fatalf("expected CommitLSN=0 without BSON commit_lsn, got %d", got)
 	}
 }
 
@@ -55,12 +56,15 @@ func TestPhaseA_CollectionItemMutateAndTxMutateWire(t *testing.T) {
 		switch cmd {
 		case cmdAuthenticate:
 			return handleMockAuth(conn, "admin", "adminpass")
-		case cmdBegin:
+		case cmdBeginEx:
+			if _, err := mockReadBytes(conn); err != nil {
+				return false
+			}
 			_ = mockWriteResp(conn, StatusOK, "OK", []byte("tx-mut-1"))
 			return true
 		case cmdCommit:
 			raw, _ := bson.Marshal(bson.M{"commit_lsn": int64(777)})
-			_ = mockWriteResp(conn, StatusOK, "OK: Committed [lsn=777]", raw)
+			_ = mockWriteResp(conn, StatusOK, "OK: Committed", raw)
 			return true
 		case cmdCollectionItemMutate:
 			col, err1 := mockReadString(conn)
@@ -95,7 +99,7 @@ func TestPhaseA_CollectionItemMutateAndTxMutateWire(t *testing.T) {
 				"commit_lsn": int64(512),
 				"document":   bson.Raw(afterDoc),
 			})
-			_ = mockWriteResp(conn, StatusOK, "OK: Mutated [lsn=512]", respRaw)
+			_ = mockWriteResp(conn, StatusOK, "OK: Mutated", respRaw)
 			return true
 		default:
 			return false
