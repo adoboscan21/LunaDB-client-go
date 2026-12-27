@@ -229,13 +229,18 @@ type OrderByClause struct {
 	Direction string `bson:"direction" json:"direction"` // "asc" or "desc"
 }
 
-// LookupClause defines a 1-to-N join between collections.
+// LookupClause defines a 1-to-N join between collections (1-2 levels deep).
 // The server always populates the target field "as" with an array of matched documents ([]bson.M).
 type LookupClause struct {
-	FromCollection string `bson:"from" json:"from"`
-	LocalField     string `bson:"localField" json:"localField"`
-	ForeignField   string `bson:"foreignField" json:"foreignField"`
-	As             string `bson:"as" json:"as"`
+	FromCollection string          `bson:"from" json:"from"`
+	LocalField     string          `bson:"localField" json:"localField"`
+	ForeignField   string          `bson:"foreignField" json:"foreignField"`
+	As             string          `bson:"as" json:"as"`
+	Filter         map[string]any  `bson:"filter,omitempty" json:"filter,omitempty"`
+	Projection     []string        `bson:"projection,omitempty" json:"projection,omitempty"`
+	OrderBy        []OrderByClause `bson:"order_by,omitempty" json:"order_by,omitempty"`
+	Limit          *int            `bson:"limit,omitempty" json:"limit,omitempty"`
+	Lookups        []LookupClause  `bson:"lookups,omitempty" json:"lookups,omitempty"`
 }
 
 // Aggregation defines a typed aggregation specification usable inside Query.Aggregations.

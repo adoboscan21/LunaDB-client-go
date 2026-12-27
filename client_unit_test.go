@@ -10,6 +10,7 @@ import (
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/binary"
+	"encoding/json"
 	"encoding/pem"
 	"errors"
 	"io"
@@ -1776,4 +1777,51 @@ func TestPhase1_MGetClientAndTx(t *testing.T) {
 		t.Fatalf("unexpected tx mget result: %+v err=%v", txRes, err)
 	}
 	_, _ = tx.Commit()
+}
+
+func TestLookupClause_2LevelNestedRoundTrip_BSONAndJSON(t *testing.T) {
+	lim := 2
+	lk := LookupClause{
+		FromCollection: "orders",
+		LocalField:     "_id",
+		ForeignField:   "user_id",
+		As:             "orders",
+		Filter:         map[string]any{"field": "status", "op": "=", "value": "paid"},
+		Projection:     []string{"_id", "total"},
+		OrderBy:        []OrderByClause{{Field: "total", Direction: "desc"}},
+		Limit:          &lim,
+		Lookups: []LookupClause{
+			{
+				FromCollection: "order_items",
+				LocalField:     "_id",
+				ForeignField:   "order_id",
+				As:             "items",
+				Projection:     []string{"sku"},
+			},
+		},
+	}
+
+	rawBSON, err := bson.Marshal(lk)
+	if err != nil {
+		t.Fatalf("bson.Marshal: %v", err)
+	}
+	var gotBSON LookupClause
+	if err := bson.Unmarshal(rawBSON, &gotBSON); err != nil {
+		t.Fatalf("bson.Unmarshal: %v", err)
+	}
+	if gotBSON.FromCollection != "orders" || gotBSON.Limit == nil || *gotBSON.Limit != 2 || len(gotBSON.Lookups) != 1 || gotBSON.Lookups[0].FromCollection != "order_items" {
+		t.Fatalf("BSON round-trip mismatch: %+v", gotBSON)
+	}
+
+	rawJSON, err := json.Marshal(lk)
+	if err != nil {
+		t.Fatalf("json.Marshal: %v", err)
+	}
+	var gotJSON LookupClause
+	if err := json.Unmarshal(rawJSON, &gotJSON); err != nil {
+		t.Fatalf("json.Unmarshal: %v", err)
+	}
+	if gotJSON.FromCollection != "orders" || gotJSON.Limit == nil || *gotJSON.Limit != 2 || len(gotJSON.OrderBy) != 1 || gotJSON.OrderBy[0].Direction != "desc" || len(gotJSON.Lookups) != 1 || gotJSON.Lookups[0].As != "items" {
+		t.Fatalf("JSON round-trip mismatch: %+v", gotJSON)
+	}
 }
