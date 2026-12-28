@@ -54,8 +54,23 @@ func (c *Client) Watch(ctx context.Context, opts ...WatchOptions) (*ChangeStream
 		return nil, fmt.Errorf("failed to marshal WatchOptions: %w", err)
 	}
 
-	cw, err := c.dialAndAuth(ctx)
+	watchCtx := ctx
+	var cancelWatch context.CancelFunc
+	var stopHandshakeBase func() bool
+	if c.baseCtx != nil {
+		watchCtx, cancelWatch = context.WithCancel(ctx)
+		stopHandshakeBase = context.AfterFunc(c.baseCtx, cancelWatch)
+		defer func() {
+			stopHandshakeBase()
+			cancelWatch()
+		}()
+	}
+
+	cw, err := c.dialAndAuth(watchCtx)
 	if err != nil {
+		if c.baseCtx != nil && c.baseCtx.Err() != nil {
+			return nil, ErrClientClosed
+		}
 		return nil, err
 	}
 
@@ -66,10 +81,13 @@ func (c *Client) Watch(ctx context.Context, opts ...WatchOptions) (*ChangeStream
 		_ = cw.closeConn()
 		return nil, err
 	}
-	resp, rtErr := c.roundTrip(ctx, cw, fb.buf.Bytes())
+	resp, rtErr := c.roundTrip(watchCtx, cw, fb.buf.Bytes())
 	releaseFrameBuilder(fb)
 	if rtErr != nil {
 		_ = cw.closeConn()
+		if c.baseCtx != nil && c.baseCtx.Err() != nil {
+			return nil, ErrClientClosed
+		}
 		return nil, rtErr
 	}
 	if !resp.OK() {
@@ -93,11 +111,18 @@ func (c *Client) Watch(ctx context.Context, opts ...WatchOptions) (*ChangeStream
 		term:        ack.Term,
 		lsn:         ack.LSN,
 	}
+	c.mu.Lock()
+	if c.isClosed {
+		c.mu.Unlock()
+		_ = cw.closeConn()
+		return nil, ErrClientClosed
+	}
 	if c.baseCtx != nil {
 		cs.stopBase = context.AfterFunc(c.baseCtx, func() {
-			_ = cs.Close()
+			cs.fail(ErrClientClosed)
 		})
 	}
+	c.mu.Unlock()
 	return cs, nil
 }
 
@@ -124,7 +149,7 @@ func (cs *ChangeStream) Err() error {
 
 // Next blocks until the next matching ChangeEvent arrives (transparently advancing ResumeToken across heartbeats),
 // the server terminates the stream with WatchFrameEnd, or ctx is cancelled.
-func (cs *ChangeStream) Next(ctx context.Context) bool {
+func (cs *ChangeStream) Next(ctx context.Context) (ok bool) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -142,11 +167,20 @@ func (cs *ChangeStream) Next(ctx context.Context) bool {
 		return false
 	}
 
-	stopCancel := context.AfterFunc(ctx, func() {
-		_ = rawConn.SetReadDeadline(time.Unix(1, 0))
-	})
+	var afterDone chan struct{}
+	var stopCancel func() bool
+	if ctx.Done() != nil {
+		afterDone = make(chan struct{})
+		stopCancel = context.AfterFunc(ctx, func() {
+			defer close(afterDone)
+			_ = rawConn.SetReadDeadline(time.Unix(1, 0))
+		})
+	}
 	defer func() {
-		if stopCancel() {
+		if stopCancel != nil && !stopCancel() {
+			<-afterDone
+		}
+		if ok {
 			_ = rawConn.SetReadDeadline(time.Time{})
 		}
 	}()
@@ -169,8 +203,9 @@ func (cs *ChangeStream) Next(ctx context.Context) bool {
 		}
 		var payload []byte
 		if n > 0 {
-			payload = make([]byte, n)
-			if _, err := io.ReadFull(cw.reader, payload); err != nil {
+			var err error
+			payload, err = readBoundedSlice(cw.reader, n)
+			if err != nil {
 				if ctx.Err() != nil {
 					cs.fail(ctx.Err())
 					return false
@@ -258,6 +293,10 @@ func (cs *ChangeStream) fail(err error) {
 		err = io.ErrUnexpectedEOF
 	}
 	cs.mu.Lock()
+	if cs.closed && cs.cw == nil {
+		cs.mu.Unlock()
+		return
+	}
 	if cs.err == nil && !cs.closed {
 		cs.err = err
 	}
@@ -265,6 +304,7 @@ func (cs *ChangeStream) fail(err error) {
 	stopBase := cs.stopBase
 	cs.stopBase = nil
 	cw := cs.cw
+	cs.cw = nil
 	cs.mu.Unlock()
 
 	if stopBase != nil {
@@ -278,7 +318,7 @@ func (cs *ChangeStream) fail(err error) {
 // Close terminates the Change Stream and closes its dedicated TLS socket.
 func (cs *ChangeStream) Close() error {
 	cs.mu.Lock()
-	if cs.closed {
+	if cs.closed && cs.cw == nil {
 		cs.mu.Unlock()
 		return nil
 	}
@@ -286,6 +326,7 @@ func (cs *ChangeStream) Close() error {
 	stopBase := cs.stopBase
 	cs.stopBase = nil
 	cw := cs.cw
+	cs.cw = nil
 	cs.mu.Unlock()
 
 	if stopBase != nil {

@@ -419,9 +419,29 @@ func (c *Client) RunInTx(ctx context.Context, fn func(tx *Tx) error, opts ...Run
 			return err
 		}
 
-		fnErr := fn(tx)
+		var fnErr error
+		fnReturned := false
+		func() {
+			defer func() {
+				if !fnReturned {
+					rbCtx, rbCancel := context.WithTimeout(context.Background(), 2*time.Second)
+					defer rbCancel()
+					_, _ = tx.RollbackContext(rbCtx)
+				}
+			}()
+			fnErr = fn(tx)
+			fnReturned = true
+		}()
 		if fnErr != nil {
-			_, _ = tx.RollbackContext(ctx)
+			rbCtx := ctx
+			var rbCancel context.CancelFunc
+			if ctx.Err() != nil {
+				rbCtx, rbCancel = context.WithTimeout(context.Background(), 2*time.Second)
+			}
+			_, _ = tx.RollbackContext(rbCtx)
+			if rbCancel != nil {
+				rbCancel()
+			}
 			if errors.Is(fnErr, ErrMVCCConflict) && attempt < cfg.MaxRetries {
 				lastErr = fnErr
 				if sleepErr := sleepBackoff(ctx, cfg.BaseBackoff, attempt); sleepErr != nil {

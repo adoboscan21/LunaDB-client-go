@@ -49,35 +49,39 @@ var (
 	ErrImmutableField    = errors.New("lunadb: cannot mutate immutable system field")
 
 	// Protocol v2.2 / v3.0 Change Stream & Causal Read sentinel errors (matchable via errors.Is).
-	ErrResumeTokenExpired = errors.New("lunadb: change stream resume token expired or invalid")
-	ErrReplicaLagExceeded = errors.New("lunadb: replica lag exceeded causal min_lsn wait budget")
+	ErrResumeTokenExpired    = errors.New("lunadb: change stream resume token expired or invalid")
+	ErrReplicaLagExceeded    = errors.New("lunadb: replica lag exceeded causal min_lsn wait budget")
+	ErrSyncQuorumUnavailable = errors.New("lunadb: synchronous replication quorum unavailable")
+	ErrNotFound              = errors.New("lunadb: resource not found")
 )
 
 // Protocol v2 / v2.1 / v2.2 structured error code strings returned by LunaDB v2.0+.
 const (
-	ErrCodeMVCCConflict      = "ERR_MVCC_CONFLICT"
-	ErrCodeUniqueViolation   = "ERR_UNIQUE_VIOLATION"
-	ErrCodeSchemaViolation   = "ERR_SCHEMA_VIOLATION"
-	ErrCodeTimeout           = "ERR_TIMEOUT"
-	ErrCodeResourceExhausted = "ERR_RESOURCE_EXHAUSTED"
-	ErrCodeReadOnlyReplica   = "ERR_READ_ONLY_REPLICA"
-	ErrCodeDiskFull          = "ERR_DISK_FULL"
-	ErrCodeKeyExists         = "ERR_KEY_EXISTS"
-	ErrCodeReadOnlyTx        = "ERR_READ_ONLY_TX"
-	ErrCodeAuthInvalid       = "ERR_AUTH_INVALID"
-	ErrCodeQuotaExceeded     = "ERR_QUOTA_EXCEEDED"
-	ErrCodeRateLimited       = "ERR_RATE_LIMITED"
-	ErrCodeTenantSuspended   = "ERR_TENANT_SUSPENDED"
-	ErrCodeEndpointWaking    = "ERR_ENDPOINT_WAKING"
-	ErrCodeFencedPrimary     = "ERR_FENCED_PRIMARY"
-	ErrCodeInvalidUpdateOp   = "ERR_INVALID_UPDATE_OP"
-	ErrCodeInvalidUpdatePath = "ERR_INVALID_UPDATE_PATH"
-	ErrCodeTypeMismatch      = "ERR_TYPE_MISMATCH"
-	ErrCodeNumericOverflow    = "ERR_NUMERIC_OVERFLOW"
-	ErrCodeImmutableField     = "ERR_IMMUTABLE_FIELD"
-	ErrCodeResumeTokenExpired = "ERR_RESUME_TOKEN_EXPIRED"
-	ErrCodeReplicaLagExceeded = "ERR_REPLICA_LAG_EXCEEDED"
-	ErrCodeNotFound           = "ERR_NOT_FOUND"
+	ErrCodeBadCommand            = "ERR_BAD_COMMAND"
+	ErrCodeMVCCConflict          = "ERR_MVCC_CONFLICT"
+	ErrCodeUniqueViolation       = "ERR_UNIQUE_VIOLATION"
+	ErrCodeSchemaViolation       = "ERR_SCHEMA_VIOLATION"
+	ErrCodeTimeout               = "ERR_TIMEOUT"
+	ErrCodeResourceExhausted     = "ERR_RESOURCE_EXHAUSTED"
+	ErrCodeReadOnlyReplica       = "ERR_READ_ONLY_REPLICA"
+	ErrCodeDiskFull              = "ERR_DISK_FULL"
+	ErrCodeKeyExists             = "ERR_KEY_EXISTS"
+	ErrCodeReadOnlyTx            = "ERR_READ_ONLY_TX"
+	ErrCodeAuthInvalid           = "ERR_AUTH_INVALID"
+	ErrCodeQuotaExceeded         = "ERR_QUOTA_EXCEEDED"
+	ErrCodeRateLimited           = "ERR_RATE_LIMITED"
+	ErrCodeTenantSuspended       = "ERR_TENANT_SUSPENDED"
+	ErrCodeEndpointWaking        = "ERR_ENDPOINT_WAKING"
+	ErrCodeFencedPrimary         = "ERR_FENCED_PRIMARY"
+	ErrCodeSyncQuorumUnavailable = "ERR_SYNC_QUORUM_UNAVAILABLE"
+	ErrCodeInvalidUpdateOp       = "ERR_INVALID_UPDATE_OP"
+	ErrCodeInvalidUpdatePath     = "ERR_INVALID_UPDATE_PATH"
+	ErrCodeTypeMismatch          = "ERR_TYPE_MISMATCH"
+	ErrCodeNumericOverflow       = "ERR_NUMERIC_OVERFLOW"
+	ErrCodeImmutableField        = "ERR_IMMUTABLE_FIELD"
+	ErrCodeResumeTokenExpired    = "ERR_RESUME_TOKEN_EXPIRED"
+	ErrCodeReplicaLagExceeded    = "ERR_REPLICA_LAG_EXCEEDED"
+	ErrCodeNotFound              = "ERR_NOT_FOUND"
 )
 
 // ServerError represents a non-OK logical status returned by the LunaDB server,
@@ -151,16 +155,21 @@ func (e *ServerError) Unwrap() error {
 		return ErrResumeTokenExpired
 	case ErrCodeReplicaLagExceeded:
 		return ErrReplicaLagExceeded
+	case ErrCodeSyncQuorumUnavailable:
+		return ErrSyncQuorumUnavailable
+	case ErrCodeNotFound:
+		return ErrNotFound
 	}
 	return nil
 }
 
 // Helper predicates on *ServerError for ergonomic v2.1 error inspection.
-func (e *ServerError) IsQuotaExceeded() bool   { return e != nil && e.Code == ErrCodeQuotaExceeded }
-func (e *ServerError) IsRateLimited() bool     { return e != nil && e.Code == ErrCodeRateLimited }
-func (e *ServerError) IsTenantSuspended() bool { return e != nil && e.Code == ErrCodeTenantSuspended }
-func (e *ServerError) IsEndpointWaking() bool  { return e != nil && e.Code == ErrCodeEndpointWaking }
-func (e *ServerError) IsFencedPrimary() bool   { return e != nil && e.Code == ErrCodeFencedPrimary }
-func (e *ServerError) IsMVCCConflict() bool       { return e != nil && e.Code == ErrCodeMVCCConflict }
-func (e *ServerError) IsUniqueViolation() bool    { return e != nil && e.Code == ErrCodeUniqueViolation }
-func (e *ServerError) IsReplicaLagExceeded() bool { return e != nil && e.Code == ErrCodeReplicaLagExceeded }
+func (e *ServerError) IsQuotaExceeded() bool         { return e != nil && e.Code == ErrCodeQuotaExceeded }
+func (e *ServerError) IsRateLimited() bool           { return e != nil && e.Code == ErrCodeRateLimited }
+func (e *ServerError) IsTenantSuspended() bool       { return e != nil && e.Code == ErrCodeTenantSuspended }
+func (e *ServerError) IsEndpointWaking() bool        { return e != nil && e.Code == ErrCodeEndpointWaking }
+func (e *ServerError) IsFencedPrimary() bool         { return e != nil && e.Code == ErrCodeFencedPrimary }
+func (e *ServerError) IsMVCCConflict() bool          { return e != nil && e.Code == ErrCodeMVCCConflict }
+func (e *ServerError) IsUniqueViolation() bool       { return e != nil && e.Code == ErrCodeUniqueViolation }
+func (e *ServerError) IsReplicaLagExceeded() bool    { return e != nil && e.Code == ErrCodeReplicaLagExceeded }
+func (e *ServerError) IsSyncQuorumUnavailable() bool { return e != nil && e.Code == ErrCodeSyncQuorumUnavailable }

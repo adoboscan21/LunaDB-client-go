@@ -313,6 +313,10 @@ func TestHTTPClientWatchNDJSON(t *testing.T) {
 		if fl != nil {
 			fl.Flush()
 		}
+		_, _ = w.Write([]byte(`{"type":"end","code":"WATCH_AWAIT_COMPLETED"}` + "\n"))
+		if fl != nil {
+			fl.Flush()
+		}
 	}))
 	defer srv.Close()
 

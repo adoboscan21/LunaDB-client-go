@@ -11,6 +11,8 @@ import (
 	"net/http"
 	"strings"
 	"sync"
+	"sync/atomic"
+	"time"
 
 	client "github.com/adoboscan21/lunadb-client-go/v3"
 )
@@ -55,8 +57,32 @@ func (c *Client) Watch(ctx context.Context, opts ...client.WatchOptions) (*EdgeC
 		}
 
 		streamCtx, cancelReq := context.WithCancel(ctx)
+		handshakeTimeout := c.defaultTimeout
+		if handshakeTimeout <= 0 {
+			handshakeTimeout = defaultRequestTimeout
+		}
+		var handshakeTimer *time.Timer
+		var handshakeDone atomic.Bool
+		var timedOut atomic.Bool
+		if _, hasDeadline := ctx.Deadline(); !hasDeadline && handshakeTimeout > 0 {
+			handshakeTimer = time.AfterFunc(handshakeTimeout, func() {
+				if handshakeDone.CompareAndSwap(false, true) {
+					timedOut.Store(true)
+					cancelReq()
+				}
+			})
+		}
+		clearHandshake := func() bool {
+			handshakeDone.Store(true)
+			if handshakeTimer != nil {
+				handshakeTimer.Stop()
+			}
+			return timedOut.Load()
+		}
+
 		req, rErr := http.NewRequestWithContext(streamCtx, http.MethodPost, c.baseURL+"/v1/watch", bytes.NewReader(bodyBytes))
 		if rErr != nil {
+			clearHandshake()
 			cancelReq()
 			return nil, rErr
 		}
@@ -72,11 +98,20 @@ func (c *Client) Watch(ctx context.Context, opts ...client.WatchOptions) (*EdgeC
 
 		resp, doErr := c.httpClient.Do(req)
 		if doErr != nil {
+			wasTimeout := clearHandshake()
 			cancelReq()
+			if wasTimeout {
+				return nil, fmt.Errorf("lunadb httpclient: watch handshake timed out: %w", context.DeadlineExceeded)
+			}
 			return nil, doErr
 		}
 
-		if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+		if resp.StatusCode >= 200 && resp.StatusCode < 300 && resp.StatusCode != http.StatusAccepted {
+			if clearHandshake() {
+				_ = resp.Body.Close()
+				cancelReq()
+				return nil, fmt.Errorf("lunadb httpclient: watch handshake timed out: %w", context.DeadlineExceeded)
+			}
 			sc := bufio.NewScanner(resp.Body)
 			sc.Buffer(make([]byte, 64*1024), maxWatchNDJSONLineBytes)
 			return &EdgeChangeStream{
@@ -89,6 +124,7 @@ func (c *Client) Watch(ctx context.Context, opts ...client.WatchOptions) (*EdgeC
 
 		errBody, _ := io.ReadAll(io.LimitReader(resp.Body, 256*1024))
 		_ = resp.Body.Close()
+		clearHandshake()
 		cancelReq()
 
 		var parsed struct {
@@ -98,15 +134,28 @@ func (c *Client) Watch(ctx context.Context, opts ...client.WatchOptions) (*EdgeC
 			Details   map[string]any `json:"details"`
 		}
 		_ = json.Unmarshal(errBody, &parsed)
+		code := parsed.Code
+		if code == "" {
+			if resp.StatusCode == http.StatusAccepted {
+				code = client.ErrCodeEndpointWaking
+			} else {
+				code = "ERR_HTTP"
+			}
+		}
+		msg := parsed.Error
+		if msg == "" {
+			msg = strings.TrimSpace(string(errBody))
+		}
+		if msg == "" {
+			msg = resp.Status
+		}
+		retryable := parsed.Retryable || resp.StatusCode == http.StatusAccepted
 		httpErr := &HTTPError{
 			HTTPStatus: resp.StatusCode,
-			Code:       parsed.Code,
-			Message:    parsed.Error,
-			Retryable:  parsed.Retryable,
+			Code:       code,
+			Message:    msg,
+			Retryable:  retryable,
 			Details:    parsed.Details,
-		}
-		if httpErr.Message == "" {
-			httpErr.Message = strings.TrimSpace(string(errBody))
 		}
 
 		if resp.StatusCode == http.StatusUnauthorized && usedBearer && !reauthed && c.username != "" && c.password != "" {
@@ -114,12 +163,14 @@ func (c *Client) Watch(ctx context.Context, opts ...client.WatchOptions) (*EdgeC
 			if c.Token() == usedToken {
 				c.SetToken("")
 			}
-			if _, authErr := c.Authenticate(ctx, c.tokenTTLSeconds); authErr == nil {
-				continue
+			if _, authErr := c.Authenticate(ctx, c.tokenTTLSeconds); authErr != nil {
+				return nil, authErr
 			}
+			attempt--
+			continue
 		}
 
-		if attempt < c.maxWakeRetries && shouldRetryWakeError(resp.StatusCode, httpErr) {
+		if attempt < c.maxWakeRetries && shouldRetryWakeError(resp.StatusCode, httpErr, true) {
 			if wErr := sleepWakeBackoff(ctx, attempt); wErr != nil {
 				return nil, wErr
 			}
@@ -163,10 +214,25 @@ func (s *EdgeChangeStream) Next(ctx context.Context) bool {
 	}
 	s.mu.Unlock()
 
-	stopCancel := context.AfterFunc(ctx, func() {
-		_ = s.Close()
-	})
-	defer stopCancel()
+	if err := ctx.Err(); err != nil {
+		s.fail(err)
+		return false
+	}
+
+	var afterDone chan struct{}
+	var stopCancel func() bool
+	if ctx.Done() != nil {
+		afterDone = make(chan struct{})
+		stopCancel = context.AfterFunc(ctx, func() {
+			defer close(afterDone)
+			s.fail(ctx.Err())
+		})
+	}
+	defer func() {
+		if stopCancel != nil && !stopCancel() {
+			<-afterDone
+		}
+	}()
 
 	for s.scanner.Scan() {
 		line := bytes.TrimSpace(s.scanner.Bytes())
@@ -220,6 +286,10 @@ func (s *EdgeChangeStream) Next(ctx context.Context) bool {
 			s.fail(fmt.Errorf("lunadb httpclient: decode ChangeEvent: %w", err))
 			return false
 		}
+		if ev.ID == "" && ev.OperationType == "" {
+			s.fail(errors.New("lunadb httpclient: decode ChangeEvent: missing id and operation_type"))
+			return false
+		}
 		s.mu.Lock()
 		s.current = ev
 		if ev.ID != "" {
@@ -241,7 +311,13 @@ func (s *EdgeChangeStream) Next(ctx context.Context) bool {
 		s.fail(ctx.Err())
 		return false
 	}
-	_ = s.Close()
+	s.mu.Lock()
+	alreadyClosed := s.closed
+	s.mu.Unlock()
+	if alreadyClosed {
+		return false
+	}
+	s.fail(io.ErrUnexpectedEOF)
 	return false
 }
 
@@ -250,12 +326,18 @@ func (s *EdgeChangeStream) fail(err error) {
 		err = nil
 	}
 	s.mu.Lock()
+	if s.closed && s.body == nil && s.cancelReq == nil {
+		s.mu.Unlock()
+		return
+	}
 	if s.err == nil && !s.closed {
 		s.err = err
 	}
 	s.closed = true
 	body := s.body
+	s.body = nil
 	cancel := s.cancelReq
+	s.cancelReq = nil
 	s.mu.Unlock()
 
 	if cancel != nil {
@@ -269,13 +351,15 @@ func (s *EdgeChangeStream) fail(err error) {
 // Close closes the underlying HTTP/2 response stream.
 func (s *EdgeChangeStream) Close() error {
 	s.mu.Lock()
-	if s.closed {
+	if s.closed && s.body == nil && s.cancelReq == nil {
 		s.mu.Unlock()
 		return nil
 	}
 	s.closed = true
 	body := s.body
+	s.body = nil
 	cancel := s.cancelReq
+	s.cancelReq = nil
 	s.mu.Unlock()
 
 	if cancel != nil {

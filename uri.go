@@ -74,12 +74,28 @@ func ParseURI(raw string) (ClientOptions, error) {
 		return ClientOptions{}, fmt.Errorf("lunadb: malformed query parameters in URI %q", redactParsedURL(u))
 	}
 
+	for _, key := range []string{"requestTimeout", "requestTimeoutMs"} {
+		vals := q[key]
+		if len(vals) == 0 {
+			continue
+		}
+		val := vals[len(vals)-1]
+		d, dErr := parseURIDuration(val)
+		if dErr != nil || d <= 0 {
+			return ClientOptions{}, fmt.Errorf("lunadb: invalid duration for %s", key)
+		}
+		opts.ReadTimeout = d
+		opts.WriteTimeout = d
+	}
+
 	for key, vals := range q {
 		if len(vals) == 0 {
 			continue
 		}
 		val := vals[len(vals)-1]
 		switch key {
+		case "requestTimeout", "requestTimeoutMs":
+			continue
 		case "token":
 			opts.Token = val
 		case "ca", "tlsCAFile", "serverCertPath":
@@ -135,13 +151,6 @@ func ParseURI(raw string) (ClientOptions, error) {
 				return ClientOptions{}, fmt.Errorf("lunadb: invalid duration for %s", key)
 			}
 			opts.DialTimeout = d
-		case "requestTimeout", "requestTimeoutMs":
-			d, dErr := parseURIDuration(val)
-			if dErr != nil || d <= 0 {
-				return ClientOptions{}, fmt.Errorf("lunadb: invalid duration for %s", key)
-			}
-			opts.ReadTimeout = d
-			opts.WriteTimeout = d
 		case "readTimeout", "readTimeoutMs":
 			d, dErr := parseURIDuration(val)
 			if dErr != nil || d <= 0 {

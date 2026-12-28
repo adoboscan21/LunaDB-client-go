@@ -358,6 +358,7 @@ type IndexSpec struct {
 	FullText            *FullTextIndexOptions `bson:"fulltext,omitempty" json:"fulltext,omitempty"`
 	Vector              *VectorIndexOptions   `bson:"vector,omitempty" json:"vector,omitempty"`
 	State               string                `bson:"state,omitempty" json:"state,omitempty"`
+	CreatedAt           time.Time             `bson:"created_at,omitempty" json:"created_at,omitempty"`
 }
 
 // PropertySchema defines validation constraints on a document property.

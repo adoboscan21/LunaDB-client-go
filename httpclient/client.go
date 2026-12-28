@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"io"
 	"math/rand/v2"
+	"net"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -179,20 +180,25 @@ func (e *HTTPError) Unwrap() error {
 		return client.ErrResumeTokenExpired
 	case client.ErrCodeReplicaLagExceeded:
 		return client.ErrReplicaLagExceeded
+	case client.ErrCodeSyncQuorumUnavailable:
+		return client.ErrSyncQuorumUnavailable
+	case client.ErrCodeNotFound:
+		return client.ErrNotFound
 	case "ERR_PAYLOAD_TOO_LARGE":
 		return client.ErrPayloadTooLarge
 	}
 	return nil
 }
 
-func (e *HTTPError) IsQuotaExceeded() bool   { return e != nil && e.Code == client.ErrCodeQuotaExceeded }
-func (e *HTTPError) IsRateLimited() bool     { return e != nil && e.Code == client.ErrCodeRateLimited }
-func (e *HTTPError) IsTenantSuspended() bool { return e != nil && e.Code == client.ErrCodeTenantSuspended }
-func (e *HTTPError) IsEndpointWaking() bool  { return e != nil && e.Code == client.ErrCodeEndpointWaking }
-func (e *HTTPError) IsFencedPrimary() bool   { return e != nil && e.Code == client.ErrCodeFencedPrimary }
-func (e *HTTPError) IsMVCCConflict() bool       { return e != nil && e.Code == client.ErrCodeMVCCConflict }
-func (e *HTTPError) IsUniqueViolation() bool    { return e != nil && e.Code == client.ErrCodeUniqueViolation }
-func (e *HTTPError) IsReplicaLagExceeded() bool { return e != nil && e.Code == client.ErrCodeReplicaLagExceeded }
+func (e *HTTPError) IsQuotaExceeded() bool         { return e != nil && e.Code == client.ErrCodeQuotaExceeded }
+func (e *HTTPError) IsRateLimited() bool           { return e != nil && e.Code == client.ErrCodeRateLimited }
+func (e *HTTPError) IsTenantSuspended() bool       { return e != nil && e.Code == client.ErrCodeTenantSuspended }
+func (e *HTTPError) IsEndpointWaking() bool        { return e != nil && e.Code == client.ErrCodeEndpointWaking }
+func (e *HTTPError) IsFencedPrimary() bool         { return e != nil && e.Code == client.ErrCodeFencedPrimary }
+func (e *HTTPError) IsMVCCConflict() bool          { return e != nil && e.Code == client.ErrCodeMVCCConflict }
+func (e *HTTPError) IsUniqueViolation() bool       { return e != nil && e.Code == client.ErrCodeUniqueViolation }
+func (e *HTTPError) IsReplicaLagExceeded() bool    { return e != nil && e.Code == client.ErrCodeReplicaLagExceeded }
+func (e *HTTPError) IsSyncQuorumUnavailable() bool { return e != nil && e.Code == client.ErrCodeSyncQuorumUnavailable }
 
 // Client is a concurrency-safe HTTP/2 Edge client for LunaDB v2.1+.
 type Client struct {
@@ -205,6 +211,7 @@ type Client struct {
 	maxWakeRetries   int
 	maxResponseBytes int64
 	httpClient       *http.Client
+	ownsHTTPClient   bool
 
 	mu               sync.RWMutex
 	bearerToken      string
@@ -243,6 +250,7 @@ func NewClient(opts Options) (*Client, error) {
 	}
 
 	hc := opts.HTTPClient
+	ownsHTTPClient := hc == nil
 	if hc == nil {
 		var tlsCfg *tls.Config
 		if opts.TLSConfig != nil {
@@ -263,13 +271,27 @@ func NewClient(opts Options) (*Client, error) {
 			}
 			tlsCfg.RootCAs = pool
 		}
+		var tr *http.Transport
+		if dt, ok := http.DefaultTransport.(*http.Transport); ok && dt != nil {
+			tr = dt.Clone()
+		} else {
+			tr = &http.Transport{
+				Proxy: http.ProxyFromEnvironment,
+			}
+		}
+		tr.TLSClientConfig = tlsCfg
+		tr.ForceAttemptHTTP2 = true
+		tr.DialContext = (&net.Dialer{
+			Timeout:   10 * time.Second,
+			KeepAlive: 30 * time.Second,
+		}).DialContext
+		tr.TLSHandshakeTimeout = 10 * time.Second
+		tr.ResponseHeaderTimeout = timeout
+		tr.MaxIdleConns = 64
+		tr.MaxIdleConnsPerHost = 64
+		tr.IdleConnTimeout = 60 * time.Second
 		hc = &http.Client{
-			Transport: &http.Transport{
-				TLSClientConfig:   tlsCfg,
-				ForceAttemptHTTP2: true,
-				MaxIdleConns:      64,
-				IdleConnTimeout:   60 * time.Second,
-			},
+			Transport: tr,
 		}
 	}
 
@@ -283,9 +305,20 @@ func NewClient(opts Options) (*Client, error) {
 		maxWakeRetries:   maxWake,
 		maxResponseBytes: maxResp,
 		httpClient:       hc,
+		ownsHTTPClient:   ownsHTTPClient,
 		bearerToken:      strings.TrimSpace(opts.Token),
 		readPreference:   opts.ReadPreference,
 	}, nil
+}
+
+// Close releases idle keep-alive connections owned by this Client.
+// When Options.HTTPClient was supplied by the caller, Close is a no-op.
+func (c *Client) Close() error {
+	if c == nil || !c.ownsHTTPClient || c.httpClient == nil {
+		return nil
+	}
+	c.httpClient.CloseIdleConnections()
+	return nil
 }
 
 // SessionLSN returns the highest durable write CommitLSN observed by this Client instance (from X-LunaDB-LSN or commit_lsn).
@@ -336,10 +369,70 @@ func isHTTPReadOperation(path string, body any) bool {
 	if path == "/v1/rpc" {
 		if m, ok := body.(map[string]any); ok {
 			op, _ := m["op"].(string)
-			return op == "get" || op == "mget" || op == "query"
+			return op == "get" || op == "mget" || op == "query" || op == "collection_list" || op == "index_list" || op == "schema_get"
 		}
 	}
 	return false
+}
+
+func injectCausalReadBody(body any, sessionLSN uint64) (updated any, pref client.ReadPreference, minLSN uint64) {
+	switch v := body.(type) {
+	case client.RollupQueryRequest:
+		pref = v.ReadPreference
+		minLSN = v.MinLSN
+		if pref == client.ReadSecondaryPreferred && minLSN == 0 && sessionLSN > 0 {
+			v.MinLSN = sessionLSN
+			minLSN = sessionLSN
+		}
+		return v, pref, minLSN
+	case *client.RollupQueryRequest:
+		if v == nil {
+			return body, "", 0
+		}
+		cp := *v
+		pref = cp.ReadPreference
+		minLSN = cp.MinLSN
+		if pref == client.ReadSecondaryPreferred && minLSN == 0 && sessionLSN > 0 {
+			cp.MinLSN = sessionLSN
+			minLSN = sessionLSN
+			return &cp, pref, minLSN
+		}
+		return v, pref, minLSN
+	case client.Query:
+		pref = v.ReadPreference
+		minLSN = v.MinLSN
+		if pref == client.ReadSecondaryPreferred && minLSN == 0 && sessionLSN > 0 {
+			v.MinLSN = sessionLSN
+			minLSN = sessionLSN
+		}
+		return v, pref, minLSN
+	case *client.Query:
+		if v == nil {
+			return body, "", 0
+		}
+		cp := *v
+		pref = cp.ReadPreference
+		minLSN = cp.MinLSN
+		if pref == client.ReadSecondaryPreferred && minLSN == 0 && sessionLSN > 0 {
+			cp.MinLSN = sessionLSN
+			minLSN = sessionLSN
+			return &cp, pref, minLSN
+		}
+		return v, pref, minLSN
+	case map[string]any:
+		if inner, ok := v["query"]; ok {
+			nextInner, innerPref, innerMin := injectCausalReadBody(inner, sessionLSN)
+			if innerPref != "" || innerMin > 0 {
+				cp := make(map[string]any, len(v))
+				for k, val := range v {
+					cp[k] = val
+				}
+				cp["query"] = nextInner
+				return cp, innerPref, innerMin
+			}
+		}
+	}
+	return body, "", 0
 }
 
 // Token returns the currently cached Bearer session token, if any.
@@ -372,14 +465,14 @@ func (c *Client) buildAuthHeader() (header string, usedBearer bool, usedToken st
 	}
 }
 
-func shouldRetryWakeError(httpStatus int, httpErr *HTTPError) bool {
+func shouldRetryWakeError(httpStatus int, httpErr *HTTPError, isRead bool) bool {
 	if httpErr == nil {
 		return false
 	}
-	if httpErr.Code == client.ErrCodeEndpointWaking {
+	if httpErr.Code == client.ErrCodeEndpointWaking || httpStatus == http.StatusAccepted {
 		return true
 	}
-	if (httpStatus == http.StatusAccepted || httpStatus == http.StatusServiceUnavailable) && httpErr.Retryable {
+	if isRead && httpStatus == http.StatusServiceUnavailable && httpErr.Retryable {
 		return true
 	}
 	return false
@@ -422,6 +515,14 @@ func (c *Client) requestJSON(ctx context.Context, method, path string, body any,
 		defer cancel()
 	}
 
+	isCausalRead := isHTTPReadOperation(path, body)
+	isRead := method == http.MethodGet || isCausalRead
+	var bodyPref client.ReadPreference
+	var bodyMinLSN uint64
+	if isCausalRead && body != nil {
+		body, bodyPref, bodyMinLSN = injectCausalReadBody(body, c.SessionLSN())
+	}
+
 	var serializedBody []byte
 	if body != nil {
 		var err error
@@ -452,14 +553,19 @@ func (c *Client) requestJSON(ctx context.Context, method, path string, body any,
 		if c.endpoint != "" {
 			req.Header.Set("X-LunaDB-Endpoint", c.endpoint)
 		}
-		if isHTTPReadOperation(path, body) {
+		if isCausalRead {
 			pref := c.ReadPreference()
-			var minLSN uint64
+			if bodyPref != "" {
+				pref = bodyPref
+			}
+			minLSN := bodyMinLSN
 			if ro, hasRO := extractReadOptions(ctx); hasRO {
 				if ro.ReadPreference != "" {
 					pref = ro.ReadPreference
 				}
-				minLSN = ro.MinLSN
+				if ro.MinLSN > 0 {
+					minLSN = ro.MinLSN
+				}
 			}
 			if pref == client.ReadSecondaryPreferred {
 				req.Header.Set("X-LunaDB-Read-Preference", string(client.ReadSecondaryPreferred))
@@ -560,7 +666,7 @@ func (c *Client) requestJSON(ctx context.Context, method, path string, body any,
 				continue
 			}
 
-			if shouldRetryWakeError(resp.StatusCode, httpErr) && attempt < c.maxWakeRetries {
+			if shouldRetryWakeError(resp.StatusCode, httpErr, isRead) && attempt < c.maxWakeRetries {
 				if sleepErr := sleepWakeBackoff(ctx, attempt); sleepErr == nil {
 					continue
 				}

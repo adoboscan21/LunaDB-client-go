@@ -34,19 +34,21 @@ type connWrapper struct {
 	authenticatedUser string
 	lastUsedNano      atomic.Int64
 	closed            atomic.Bool
+	closeOnce         sync.Once
+	closeErr          error
 }
 
 func (cw *connWrapper) closeConn() error {
 	if cw == nil {
 		return nil
 	}
-	cw.closed.Store(true)
-	if cw.conn != nil {
-		err := cw.conn.Close()
-		cw.conn = nil
-		return err
-	}
-	return nil
+	cw.closeOnce.Do(func() {
+		cw.closed.Store(true)
+		if cw.conn != nil {
+			cw.closeErr = cw.conn.Close()
+		}
+	})
+	return cw.closeErr
 }
 
 type poolWaiter struct {
@@ -402,6 +404,7 @@ func (c *Client) Close() error {
 	c.connected = false
 	c.authenticated.Store(false)
 	c.password = ""
+	c.token = ""
 	close(c.closedCh)
 	baseCancel := c.baseCancel
 
@@ -641,7 +644,10 @@ func (c *Client) performTokenAuthentication(ctx context.Context, cw *connWrapper
 		cw.authenticatedUser = "token"
 		return nil
 	}
-	return fmt.Errorf("%w: %w", ErrAuthFailed, resp.Err())
+	if resp.StatusCode == StatusUnauthorized || responseStructuredCode(resp) == ErrCodeAuthInvalid {
+		return fmt.Errorf("%w: %w", ErrAuthFailed, resp.Err())
+	}
+	return resp.Err()
 }
 
 func (c *Client) performAuthentication(ctx context.Context, cw *connWrapper, username, password string) error {
@@ -664,7 +670,10 @@ func (c *Client) performAuthentication(ctx context.Context, cw *connWrapper, use
 		cw.authenticatedUser = username
 		return nil
 	}
-	return fmt.Errorf("%w: %w", ErrAuthFailed, resp.Err())
+	if resp.StatusCode == StatusUnauthorized || responseStructuredCode(resp) == ErrCodeAuthInvalid {
+		return fmt.Errorf("%w: %w", ErrAuthFailed, resp.Err())
+	}
+	return resp.Err()
 }
 
 func (c *Client) acquireConnWithState(ctx context.Context) (*connWrapper, bool, error) {
@@ -776,7 +785,9 @@ func (c *Client) cancelWaiter(w *poolWaiter) {
 	removed := false
 	for i, candidate := range c.waiters {
 		if candidate == w {
-			c.waiters = append(c.waiters[:i], c.waiters[i+1:]...)
+			copy(c.waiters[i:], c.waiters[i+1:])
+			c.waiters[len(c.waiters)-1] = nil
+			c.waiters = c.waiters[:len(c.waiters)-1]
 			removed = true
 			break
 		}
@@ -989,7 +1000,9 @@ func isIdempotentReadCommand(cmd byte) bool {
 		cmdCollectionItemGetMany,
 		cmdCollectionItemList,
 		cmdCollectionQuery,
-		cmdCollectionSchemaGet:
+		cmdCollectionSchemaGet,
+		cmdRollupList,
+		cmdRollupQuery:
 		return true
 	default:
 		return false
