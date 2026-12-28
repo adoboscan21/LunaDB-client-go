@@ -352,3 +352,48 @@ func TestHTTPClientWatchNDJSON(t *testing.T) {
 	}
 }
 
+func TestHTTPClientCollectionSchemaGet(t *testing.T) {
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		if body["op"] != "schema_get" {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		if body["collection"] == "missing" {
+			w.WriteHeader(http.StatusNotFound)
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": false, "code": "ERR_NOT_FOUND", "error": "schema not found"})
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"ok": true,
+			"schema": map[string]any{
+				"mode":     "strict",
+				"required": []string{"email"},
+				"properties": map[string]any{
+					"email": map[string]any{"type": "string"},
+				},
+			},
+		})
+	}))
+	defer srv.Close()
+
+	hc, err := NewClient(Options{
+		BaseURL:       srv.URL,
+		Token:         "tok-schema",
+		ServerCertPEM: testCertPEM(srv),
+	})
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+	got, err := hc.CollectionSchemaGet(context.Background(), "users")
+	if err != nil || got == nil || got.Mode != "strict" || len(got.Required) != 1 {
+		t.Fatalf("unexpected CollectionSchemaGet result: got=%+v err=%v", got, err)
+	}
+	missing, err := hc.CollectionSchemaGet(context.Background(), "missing")
+	if err != nil || missing != nil {
+		t.Fatalf("expected (nil, nil) for missing schema, got=%+v err=%v", missing, err)
+	}
+}
+

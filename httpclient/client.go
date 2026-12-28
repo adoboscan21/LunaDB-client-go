@@ -1023,6 +1023,25 @@ func (c *Client) CollectionSchemaSet(ctx context.Context, collection string, sch
 	}, nil)
 }
 
+// CollectionSchemaGet retrieves the BSON schema configured on collection, returning (nil, nil) if none exists.
+func (c *Client) CollectionSchemaGet(ctx context.Context, collection string) (*client.CollectionSchema, error) {
+	var res struct {
+		Schema *client.CollectionSchema `json:"schema"`
+	}
+	err := c.RPC(ctx, map[string]any{
+		"op":         "schema_get",
+		"collection": collection,
+	}, &res)
+	if err != nil {
+		var hErr *HTTPError
+		if errors.As(err, &hErr) && (hErr.HTTPStatus == http.StatusNotFound || hErr.Code == "ERR_NOT_FOUND") {
+			return nil, nil
+		}
+		return nil, err
+	}
+	return res.Schema, nil
+}
+
 // CollectionAnalyze computes optimizer statistics for collection and returns a normalized AnalyzeResult.
 func (c *Client) CollectionAnalyze(ctx context.Context, collection string) (*client.AnalyzeResult, error) {
 	var raw map[string]any
