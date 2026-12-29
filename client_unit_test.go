@@ -81,7 +81,7 @@ func handleMockHello(conn net.Conn) bool {
 	}
 	infoBytes, _ := bson.Marshal(bson.M{
 		"protocol_version": 3,
-		"server_version":   "3.2.0",
+		"server_version":   "3.3.0",
 		"role":             "primary",
 		"cluster_id":       "mock-cluster",
 		"term":             uint64(1),
@@ -91,7 +91,7 @@ func handleMockHello(conn net.Conn) bool {
 			"quota_errors", "timelines",
 		},
 	})
-	_ = mockWriteResp(conn, StatusOK, "OK: LunaDB v3.2.0 ready", infoBytes)
+	_ = mockWriteResp(conn, StatusOK, "OK: LunaDB v3.3.0 ready", infoBytes)
 	return true
 }
 
@@ -1342,7 +1342,7 @@ func TestLazyConnectMaxIdleTimeAndDeadSocketReadRecovery(t *testing.T) {
 	if got := connections.Load(); got != 1 {
 		t.Fatalf("expected 1 connection after first Get, got %d", got)
 	}
-	if info := c.ServerInfo(); info == nil || info.ServerVersion != "3.2.0" || info.Term != 1 {
+	if info := c.ServerInfo(); info == nil || info.ServerVersion != "3.3.0" || info.Term != 1 {
 		t.Fatalf("unexpected ServerInfo: %+v", info)
 	}
 
@@ -1421,7 +1421,7 @@ func TestEndpointWakingRetryAndV21StructuredErrors(t *testing.T) {
 						}
 						infoBytes, _ := bson.Marshal(bson.M{
 							"protocol_version": 3,
-							"server_version":   "3.2.0",
+							"server_version":   "3.3.0",
 							"role":             "primary",
 							"cluster_id":       "woke-cluster",
 							"term":             uint64(3),
@@ -1844,7 +1844,7 @@ func TestRollupQuery_CausalReadPreferenceAndMinLSN(t *testing.T) {
 					}
 				}
 			}
-			srvHello, _ := bson.Marshal(ServerInfo{ProtocolVersion: 3, ServerVersion: "3.2.0", Role: "primary", Term: 1})
+			srvHello, _ := bson.Marshal(ServerInfo{ProtocolVersion: 3, ServerVersion: "3.3.0", Role: "primary", Term: 1})
 			_ = mockWriteResp(conn, StatusOK, "OK", srvHello)
 			return true
 		case cmdAuthenticate:

@@ -38,7 +38,7 @@ func TestHTTPClientParityWakeRetryAndAutoReauth(t *testing.T) {
 		case "/v1/health":
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"status":     "ok",
-				"version":    "3.2.0",
+				"version":    "3.3.0",
 				"role":       "primary",
 				"cluster_id": "cls-1",
 				"term":       3,

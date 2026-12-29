@@ -154,7 +154,7 @@ func TestWave2_P164_L4DeadlineCleared(t *testing.T) {
 			return
 		}
 		_, _ = mockReadBytes(serverRaw)
-		helloRaw, _ := bson.Marshal(bson.M{"protocol_version": 3, "server_version": "3.2.0"})
+		helloRaw, _ := bson.Marshal(bson.M{"protocol_version": 3, "server_version": "3.3.0"})
 		_ = mockWriteResp(serverRaw, StatusOK, "OK", helloRaw)
 
 		// AUTH
