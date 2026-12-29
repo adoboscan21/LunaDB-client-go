@@ -24,7 +24,7 @@ The official Go connector for **LunaDB v3.2.0** (`package client`, Go module pat
 
 ## 1. Installation & Requirements
 
-- **Go 1.24.4+** (`CGO_ENABLED=0` compatible on Linux, macOS, and Windows)
+- **Go 1.27.5+** (`CGO_ENABLED=0` compatible on Linux, macOS, and Windows)
 
 ```bash
 go get github.com/adoboscan21/lunadb-client-go/v3@latest
