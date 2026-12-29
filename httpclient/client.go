@@ -286,7 +286,7 @@ func NewClient(opts Options) (*Client, error) {
 			KeepAlive: 30 * time.Second,
 		}).DialContext
 		tr.TLSHandshakeTimeout = 10 * time.Second
-		tr.ResponseHeaderTimeout = timeout
+		tr.ResponseHeaderTimeout = 0
 		tr.MaxIdleConns = 64
 		tr.MaxIdleConnsPerHost = 64
 		tr.IdleConnTimeout = 60 * time.Second
@@ -362,17 +362,131 @@ func (c *Client) SetReadPreference(pref client.ReadPreference) {
 	c.mu.Unlock()
 }
 
-func isHTTPReadOperation(path string, body any) bool {
-	if path == "/v1/query" || (strings.HasPrefix(path, "/v1/collections/") && (strings.HasSuffix(path, "/mget") || (strings.Contains(path, "/rollups/") && strings.HasSuffix(path, "/query")))) {
+func isHTTPReadOperation(method, path string, body any) bool {
+	switch method {
+	case http.MethodGet:
 		return true
+	case http.MethodPost:
+		if path == "/v1/query" {
+			return true
+		}
+		if strings.HasPrefix(path, "/") {
+			parts := strings.Split(strings.TrimPrefix(path, "/"), "/")
+			if len(parts) == 4 && parts[0] == "v1" && parts[1] == "collections" && parts[2] != "" && parts[3] == "mget" {
+				return true
+			}
+			if len(parts) == 6 && parts[0] == "v1" && parts[1] == "collections" && parts[2] != "" && parts[3] == "rollups" && parts[4] != "" && parts[5] == "query" {
+				return true
+			}
+		}
+		if path == "/v1/rpc" {
+			if m, ok := body.(map[string]any); ok {
+				op, _ := m["op"].(string)
+				return op == "get" || op == "mget" || op == "query" || op == "collection_list" || op == "index_list" || op == "schema_get"
+			}
+		}
+		return false
+	default:
+		return false
 	}
-	if path == "/v1/rpc" {
-		if m, ok := body.(map[string]any); ok {
-			op, _ := m["op"].(string)
-			return op == "get" || op == "mget" || op == "query" || op == "collection_list" || op == "index_list" || op == "schema_get"
+}
+
+func parseReadPrefValue(raw any) client.ReadPreference {
+	switch p := raw.(type) {
+	case client.ReadPreference:
+		return p
+	case string:
+		return client.ReadPreference(p)
+	default:
+		return ""
+	}
+}
+
+func parseMinLSNValue(raw any) uint64 {
+	switch n := raw.(type) {
+	case uint64:
+		return n
+	case uint32:
+		return uint64(n)
+	case uint:
+		return uint64(n)
+	case int64:
+		if n > 0 {
+			return uint64(n)
+		}
+	case int32:
+		if n > 0 {
+			return uint64(n)
+		}
+	case int:
+		if n > 0 {
+			return uint64(n)
+		}
+	case float64:
+		if n > 0 && float64(uint64(n)) == n {
+			return uint64(n)
+		}
+	case json.Number:
+		if u, err := strconv.ParseUint(n.String(), 10, 64); err == nil && u > 0 {
+			return u
 		}
 	}
-	return false
+	return 0
+}
+
+func overrideReadPreferencePrimary(body any) (any, bool) {
+	switch v := body.(type) {
+	case client.RollupQueryRequest:
+		if v.ReadPreference != "" && v.ReadPreference != client.ReadPrimary {
+			v.ReadPreference = client.ReadPrimary
+			return v, true
+		}
+	case *client.RollupQueryRequest:
+		if v != nil && v.ReadPreference != "" && v.ReadPreference != client.ReadPrimary {
+			cp := *v
+			cp.ReadPreference = client.ReadPrimary
+			return &cp, true
+		}
+	case client.Query:
+		if v.ReadPreference != "" && v.ReadPreference != client.ReadPrimary {
+			v.ReadPreference = client.ReadPrimary
+			return v, true
+		}
+	case *client.Query:
+		if v != nil && v.ReadPreference != "" && v.ReadPreference != client.ReadPrimary {
+			cp := *v
+			cp.ReadPreference = client.ReadPrimary
+			return &cp, true
+		}
+	case map[string]any:
+		changed := false
+		var cp map[string]any
+		clone := func() map[string]any {
+			if cp == nil {
+				cp = make(map[string]any, len(v))
+				for k, val := range v {
+					cp[k] = val
+				}
+			}
+			return cp
+		}
+		if rawPref, exists := v["read_preference"]; exists {
+			if p := parseReadPrefValue(rawPref); p != "" && p != client.ReadPrimary {
+				clone()["read_preference"] = string(client.ReadPrimary)
+				changed = true
+			}
+		}
+		if inner, exists := v["query"]; exists {
+			if nextInner, innerChanged := overrideReadPreferencePrimary(inner); innerChanged {
+				clone()["query"] = nextInner
+				changed = true
+			}
+		}
+		if changed {
+			return cp, true
+		}
+	}
+	return body, false
 }
 
 func injectCausalReadBody(body any, sessionLSN uint64) (updated any, pref client.ReadPreference, minLSN uint64) {
@@ -430,6 +544,23 @@ func injectCausalReadBody(body any, sessionLSN uint64) (updated any, pref client
 				cp["query"] = nextInner
 				return cp, innerPref, innerMin
 			}
+		}
+		if rawPref, ok := v["read_preference"]; ok {
+			pref = parseReadPrefValue(rawPref)
+		}
+		if rawMin, ok := v["min_lsn"]; ok {
+			minLSN = parseMinLSNValue(rawMin)
+		}
+		if pref == client.ReadSecondaryPreferred && minLSN == 0 && sessionLSN > 0 {
+			cp := make(map[string]any, len(v)+1)
+			for k, val := range v {
+				cp[k] = val
+			}
+			cp["min_lsn"] = sessionLSN
+			return cp, pref, sessionLSN
+		}
+		if pref != "" || minLSN > 0 {
+			return v, pref, minLSN
 		}
 	}
 	return body, "", 0
@@ -515,11 +646,16 @@ func (c *Client) requestJSON(ctx context.Context, method, path string, body any,
 		defer cancel()
 	}
 
-	isCausalRead := isHTTPReadOperation(path, body)
-	isRead := method == http.MethodGet || isCausalRead
+	isRead := isHTTPReadOperation(method, path, body)
+	isCausalRead := isRead && method == http.MethodPost
+	ro, hasRO := extractReadOptions(ctx)
+	explicitPrimary := hasRO && ro.ReadPreference == client.ReadPrimary
 	var bodyPref client.ReadPreference
 	var bodyMinLSN uint64
 	if isCausalRead && body != nil {
+		if explicitPrimary {
+			body, _ = overrideReadPreferencePrimary(body)
+		}
 		body, bodyPref, bodyMinLSN = injectCausalReadBody(body, c.SessionLSN())
 	}
 
@@ -559,7 +695,7 @@ func (c *Client) requestJSON(ctx context.Context, method, path string, body any,
 				pref = bodyPref
 			}
 			minLSN := bodyMinLSN
-			if ro, hasRO := extractReadOptions(ctx); hasRO {
+			if hasRO {
 				if ro.ReadPreference != "" {
 					pref = ro.ReadPreference
 				}
@@ -575,8 +711,13 @@ func (c *Client) requestJSON(ctx context.Context, method, path string, body any,
 				if minLSN > 0 {
 					req.Header.Set("X-LunaDB-Min-LSN", strconv.FormatUint(minLSN, 10))
 				}
-			} else if minLSN > 0 {
-				req.Header.Set("X-LunaDB-Min-LSN", strconv.FormatUint(minLSN, 10))
+			} else {
+				if explicitPrimary {
+					req.Header.Set("X-LunaDB-Read-Preference", string(client.ReadPrimary))
+				}
+				if minLSN > 0 {
+					req.Header.Set("X-LunaDB-Min-LSN", strconv.FormatUint(minLSN, 10))
+				}
 			}
 		}
 

@@ -992,6 +992,36 @@ func (c *Client) executeBuiltFrame(ctx context.Context, cmd byte, fn func(fb *fr
 	return c.executeFrame(ctx, fb.buf.Bytes())
 }
 
+func isWriteCommand(cmd byte) bool {
+	switch cmd {
+	case cmdCollectionCreate,
+		cmdCollectionDelete,
+		cmdCollectionIndexDelete,
+		cmdCollectionItemSet,
+		cmdCollectionItemSetMany,
+		cmdCollectionItemDelete,
+		cmdCollectionItemDeleteMany,
+		cmdCollectionItemUpdateMany,
+		cmdCollectionUpdateWhere,
+		cmdCollectionDeleteWhere,
+		cmdChangeUserPassword,
+		cmdUserCreate,
+		cmdUserUpdate,
+		cmdUserDelete,
+		cmdRestore,
+		cmdCommit,
+		cmdIndexCreateEx,
+		cmdCollectionSchemaSet,
+		cmdAnalyze,
+		cmdCollectionItemMutate,
+		cmdRollupCreate,
+		cmdRollupDelete:
+		return true
+	default:
+		return false
+	}
+}
+
 func isIdempotentReadCommand(cmd byte) bool {
 	switch cmd {
 	case cmdCollectionList,
@@ -1118,7 +1148,7 @@ func (c *Client) executeFrame(ctx context.Context, frame []byte) (*CommandRespon
 	if evictPool {
 		c.evictIdleUpTo(time.Now().UnixNano())
 	}
-	if resp != nil && resp.OK() {
+	if resp != nil && resp.OK() && isWriteCommand(cmd) {
 		if lsn := resp.CommitLSN(); lsn > 0 {
 			c.ObserveLSN(lsn)
 		}

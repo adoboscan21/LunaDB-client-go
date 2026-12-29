@@ -160,6 +160,9 @@ func (e *ServerError) Unwrap() error {
 	case ErrCodeNotFound:
 		return ErrNotFound
 	}
+	if e.Code == "" && e.StatusCode == StatusNotFound {
+		return ErrNotFound
+	}
 	return nil
 }
 
