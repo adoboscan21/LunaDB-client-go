@@ -73,11 +73,11 @@ func (c *Client) Watch(ctx context.Context, opts ...client.WatchOptions) (*EdgeC
 			})
 		}
 		clearHandshake := func() bool {
-			handshakeDone.Store(true)
+			won := handshakeDone.CompareAndSwap(false, true)
 			if handshakeTimer != nil {
 				handshakeTimer.Stop()
 			}
-			return timedOut.Load()
+			return !won || timedOut.Load()
 		}
 
 		req, rErr := http.NewRequestWithContext(streamCtx, http.MethodPost, c.baseURL+"/v1/watch", bytes.NewReader(bodyBytes))

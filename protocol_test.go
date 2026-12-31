@@ -116,7 +116,7 @@ func TestFrameBuilder_ValidationLimits(t *testing.T) {
 		}
 		return fb.writeKeysSlice(tooManyKeys)
 	}); !errors.Is(err, ErrPayloadTooLarge) {
-		t.Fatalf("expected ErrPayloadTooLarge for >100k keys, got %v", err)
+		t.Fatalf("expected ErrPayloadTooLarge for >65k keys, got %v", err)
 	}
 
 	// Over MaxBytesLen

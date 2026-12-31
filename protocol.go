@@ -94,7 +94,7 @@ const (
 	MaxBcryptPasswordBytes int    = 72
 	MaxStringLen           uint32 = 32 * 1024 * 1024  // 32 MB
 	MaxBytesLen            uint32 = 64 * 1024 * 1024  // 64 MB
-	MaxDeleteKeysCount     uint32 = 100000            // 100k keys per DELETE_MANY
+	MaxDeleteKeysCount     uint32 = 65000             // 65k keys per DELETE_MANY (aligned with server CDC TailOpIdx < 65535)
 	MaxMGetKeys            uint32 = 10000             // 10k keys per MGET
 	MaxTotalPayloadLen     int    = 160 * 1024 * 1024 // 160 MB total frame safety bound
 	preallocChunkCap       uint32 = 4096

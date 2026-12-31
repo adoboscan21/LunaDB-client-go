@@ -271,7 +271,7 @@ func (c *Client) CollectionItemDeleteContext(ctx context.Context, collectionName
 	})
 }
 
-// CollectionItemDeleteMany deletes up to 100,000 keys in a single batch.
+// CollectionItemDeleteMany deletes up to 65,000 keys in a single batch.
 func (c *Client) CollectionItemDeleteMany(collectionName string, keys []string) (*CommandResponse, error) {
 	return c.CollectionItemDeleteManyContext(context.Background(), collectionName, keys)
 }
